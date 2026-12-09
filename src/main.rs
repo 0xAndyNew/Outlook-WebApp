@@ -407,32 +407,32 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     return;
   }
 
-  // ---- 1. Native Windows Toast Notification Bridge ----
-  let lastExplicitNotifyAt = 0;
+  // ---- 1. Native Windows Toast Notification Bridge (4-layer detector) ----
+  let lastRichNotifyAt = 0;
   let lastDedupKey = '';
   let lastDedupAt = 0;
 
-  function postNativeNotify(title, body, isExplicit) {
+  function postNativeNotify(title, body, isRich) {
     const t = String(title || 'OutlookWeb').trim().slice(0, 160);
     const b = String(body || '').trim().slice(0, 400);
     if (!t && !b) return;
     const now = Date.now();
     const key = t + '\n' + b;
-    if (key === lastDedupKey && (now - lastDedupAt) < 3000) return;
+    if (key === lastDedupKey && (now - lastDedupAt) < 4000) return;
     lastDedupKey = key;
     lastDedupAt = now;
-    if (isExplicit) lastExplicitNotifyAt = now;
+    if (isRich) lastRichNotifyAt = now;
     try {
+      const payload = JSON.stringify({ cmd: 'ms365_notify', title: t, body: b });
       if (window.ipc && window.ipc.postMessage) {
-        window.ipc.postMessage(JSON.stringify({
-          cmd: 'ms365_notify',
-          title: t,
-          body: b
-        }));
+        window.ipc.postMessage(payload);
+      } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(payload);
       }
     } catch (_) {}
   }
 
+  // Layer 1: Intercept Web Notification API & ServiceWorker showNotification
   try {
     const NativeNotificationShim = function(title, options) {
       const opts = options || {};
@@ -493,29 +493,198 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     }
   } catch (_) {}
 
-  // Fallback monitor: detect unread count increase in Outlook Web document.title (e.g. "(1) Mail - ...")
-  let prevUnread = null;
+  // Layer 2: Watch active OWA message list ([data-convid]) for brand-new unread emails
+  // Extracts exact Sender + Subject + Preview directly from the new row's ARIA label / text!
+  const knownConvIds = new Set();
+  let lastRouteKey = '';
+  let routeStabilizeUntil = Date.now() + 5000;
+
+  function parseOwaRowInfo(el) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const lower = aria.toLowerCase();
+    const isUnread =
+      lower.startsWith('unread') ||
+      lower.startsWith('chưa đọc') ||
+      lower.includes(' unread ') ||
+      lower.includes(' chưa đọc ') ||
+      !!el.querySelector('[aria-label*="Unread"], [aria-label*="Chưa đọc"], [title*="Mark as read"], [title*="Đánh dấu là đã đọc"]');
+
+    // Extract clean lines from textContent or aria-label
+    let sender = '';
+    let subject = '';
+    const senderEl = el.querySelector('span[title*="@"], span[title]');
+    if (senderEl && senderEl.textContent) {
+      sender = senderEl.textContent.trim();
+    }
+    if (aria) {
+      const cleaned = aria
+        .replace(/^(Unread|Collapsed|Expanded|Flagged|Pinned|Has attachments|Chưa đọc|Đã thu gọn|Đã ghim)\s+/gi, '')
+        .replace(/^(Unread|Collapsed|Expanded|Flagged|Pinned|Has attachments|Chưa đọc|Đã thu gọn|Đã ghim)\s+/gi, '')
+        .trim();
+      if (!sender) {
+        const parts = cleaned.split(/\s{2,}|\n/).filter(Boolean);
+        sender = parts[0] || 'Thư mới — OutlookWeb';
+        subject = parts.slice(1).join(' — ');
+      } else {
+        subject = cleaned;
+      }
+    }
+    if (!subject) {
+      const lines = (el.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+      if (!sender && lines.length > 0) sender = lines[0];
+      subject = lines.slice(1, 3).join(' — ');
+    }
+    return { isUnread, sender: sender || 'Thư mới — OutlookWeb', body: subject };
+  }
+
+  function scanNewMessages() {
+    const routeKey = location.pathname + location.search;
+    if (routeKey !== lastRouteKey) {
+      lastRouteKey = routeKey;
+      routeStabilizeUntil = Date.now() + 3500;
+      knownConvIds.clear();
+    }
+
+    const rows = document.querySelectorAll('[data-convid]');
+    if (!rows.length) return;
+
+    const now = Date.now();
+    if (now < routeStabilizeUntil || knownConvIds.size === 0) {
+      for (const r of rows) {
+        const id = r.getAttribute('data-convid');
+        if (id) knownConvIds.add(id);
+      }
+      return;
+    }
+
+    // Check top 3 rows for a brand-new unread conversation arriving at the top
+    const checkCount = Math.min(rows.length, 3);
+    for (let i = 0; i < checkCount; i++) {
+      const r = rows[i];
+      const id = r.getAttribute('data-convid');
+      if (!id || knownConvIds.has(id)) continue;
+      knownConvIds.add(id);
+      const info = parseOwaRowInfo(r);
+      if (info.isUnread) {
+        postNativeNotify(info.sender, info.body || 'Bạn có thư mới trong OutlookWeb.', true);
+      }
+    }
+    // Keep Set synchronized with all currently visible rows
+    for (let i = checkCount; i < rows.length; i++) {
+      const id = rows[i].getAttribute('data-convid');
+      if (id) knownConvIds.add(id);
+    }
+    if (knownConvIds.size > 1500) {
+      knownConvIds.clear();
+      for (const r of rows) {
+        const id = r.getAttribute('data-convid');
+        if (id) knownConvIds.add(id);
+      }
+    }
+  }
+
+  // Layer 3: Watch ALL Folder Tree unread counts ([role="treeitem"]) — catches emails routed to
+  // Inbox AND any subfolders (e.g. FTI.Support, A ThắngNX...) even when viewing another folder or in tray!
+  const IGNORED_FOLDERS = [
+    'sent items', 'đã gửi', 'mục đã gửi',
+    'drafts', 'bản nháp', 'thư nháp',
+    'deleted items', 'mục đã xóa', 'trash',
+    'junk email', 'email rác', 'thư rác',
+    'outbox', 'hộp thư đi', 'archive', 'lưu trữ'
+  ];
+  const folderUnreadMap = new Map();
+  let folderWarmupUntil = Date.now() + 6000;
+
+  function extractFolderUnread(treeItem) {
+    const rawName = (
+      treeItem.getAttribute('data-folder-name') ||
+      treeItem.getAttribute('title') ||
+      treeItem.getAttribute('aria-label') ||
+      ''
+    ).trim();
+    if (!rawName) return null;
+
+    // Extract clean display name & unread number from treeitem text/aria-label
+    const textLines = (treeItem.innerText || '')
+      .split('\n')
+      .map(s => s.trim())
+      .filter(Boolean);
+    const folderLabel = textLines[0] || rawName.split(/\s+\d+/)[0].trim();
+    const low = folderLabel.toLowerCase();
+    if (IGNORED_FOLDERS.some(ig => low === ig || low.startsWith(ig + ' '))) {
+      return null;
+    }
+
+    let count = 0;
+    // Check explicit unread badge number (typically last short numeric line inside treeitem)
+    for (let i = textLines.length - 1; i >= 1; i--) {
+      if (/^\d{1,6}$/.test(textLines[i])) {
+        count = parseInt(textLines[i], 10);
+        break;
+      }
+    }
+    if (count === 0) {
+      const aria = treeItem.getAttribute('aria-label') || '';
+      const m = aria.match(/(\d+)\s*(unread|chưa đọc)/i);
+      if (m) count = parseInt(m[1], 10);
+    }
+
+    const key = (treeItem.getAttribute('data-folder-name') || folderLabel).toLowerCase();
+    return { key, name: folderLabel, count };
+  }
+
+  function scanFolderUnreads() {
+    const items = document.querySelectorAll('[role="treeitem"]');
+    if (!items.length) return;
+    const now = Date.now();
+    const warming = now < folderWarmupUntil;
+
+    for (const item of items) {
+      const info = extractFolderUnread(item);
+      if (!info) continue;
+      const prev = folderUnreadMap.get(info.key);
+      folderUnreadMap.set(info.key, info.count);
+      if (warming || prev === undefined) continue;
+
+      if (info.count > prev) {
+        const delta = info.count - prev;
+        const fName = info.name;
+        const total = info.count;
+        // Wait 950ms so Layer 1 / Layer 2 (with exact sender + subject) take priority if available
+        setTimeout(() => {
+          if (Date.now() - lastRichNotifyAt > 3500) {
+            const msg = delta === 1
+              ? 'Bạn có 1 thư mới chưa đọc (tổng ' + total + ' thư chưa đọc).'
+              : 'Bạn có ' + delta + ' thư mới chưa đọc (tổng ' + total + ' thư chưa đọc).';
+            postNativeNotify('Thư mới — ' + fName, msg, false);
+          }
+        }, 950);
+      }
+    }
+  }
+
+  // Layer 4: Fallback document.title unread counter "(N)"
+  let prevTitleUnread = null;
   let titleReadyAt = Date.now() + 6000;
   function checkTitleUnread() {
     const m = (document.title || '').match(/^\s*\((\d+)\)/);
     const count = m ? parseInt(m[1], 10) : 0;
-    if (prevUnread === null) {
-      prevUnread = count;
+    if (prevTitleUnread === null) {
+      prevTitleUnread = count;
       return;
     }
-    if (count > prevUnread && Date.now() > titleReadyAt) {
-      const delta = count - prevUnread;
-      // Only fire fallback if explicit window.Notification didn't already fire
+    if (count > prevTitleUnread && Date.now() > titleReadyAt) {
+      const delta = count - prevTitleUnread;
       setTimeout(() => {
-        if (Date.now() - lastExplicitNotifyAt > 3500) {
+        if (Date.now() - lastRichNotifyAt > 3500) {
           const msg = delta === 1
             ? 'Bạn có 1 thư mới chưa đọc (' + count + ' thư chưa đọc).'
             : 'Bạn có ' + delta + ' thư mới chưa đọc (' + count + ' thư chưa đọc).';
           postNativeNotify('Thư mới — OutlookWeb', msg, false);
         }
-      }, 900);
+      }, 1100);
     }
-    prevUnread = count;
+    prevTitleUnread = count;
   }
 
   // ---- 2. Hide MS365 Left Navigation Rail ----
@@ -594,15 +763,27 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     }
   }
 
-  function boot() {
+  function runAllChecks() {
     applyRailState();
+    scanNewMessages();
+    scanFolderUnreads();
     checkTitleUnread();
+  }
+
+  let debounceTimer = null;
+  function scheduleChecks() {
+    if (debounceTimer) return;
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      runAllChecks();
+    }, 250);
+  }
+
+  function boot() {
+    runAllChecks();
     if (document.body) {
-      const obs = new MutationObserver(() => {
-        applyRailState();
-        checkTitleUnread();
-      });
-      obs.observe(document.body, { childList: true, subtree: true });
+      const obs = new MutationObserver(() => scheduleChecks());
+      obs.observe(document.body, { childList: true, subtree: true, characterData: true });
     }
     const titleEl = document.querySelector('title');
     if (titleEl) {
@@ -616,10 +797,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
   } else {
     boot();
   }
-  setInterval(() => {
-    applyRailState();
-    checkTitleUnread();
-  }, 1500);
+  setInterval(runAllChecks, 2000);
 })();
 "#;
 
@@ -646,6 +824,16 @@ fn main() -> wry::Result<()> {
                 .iter()
                 .any(|a| a == "--quiet" || a == "/s" || a == "--silent");
             let _ = windows_integration::run_uninstaller(quiet);
+            return Ok(());
+        }
+        if args_lower.iter().any(|a| a == "--test-notify") {
+            notifications::init_windows_notifications();
+            let _ = notifications::show_windows_toast(
+                "OutlookWeb — Thông báo Windows",
+                "Thông báo Windows 10/11 đã hoạt động thành công! Bấm để mở OutlookWeb.",
+                || {},
+            );
+            std::thread::sleep(std::time::Duration::from_millis(600));
             return Ok(());
         }
     }

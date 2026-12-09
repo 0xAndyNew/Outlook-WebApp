@@ -73,9 +73,17 @@ mod win_toast {
         let key_path = format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}");
         let (key, _) = root.create_subkey(&key_path)?;
         key.set_value("DisplayName", &"OutlookWeb")?;
-        key.set_value("IconBackgroundColor", &"0")?;
+        key.set_value("ShowInSettings", &1u32)?;
         if let Some(p) = logo_path {
             key.set_value("IconUri", &p.display().to_string())?;
+        }
+        // Ensure Windows Notification Settings allows banners & Action Center for OutlookWeb.App
+        let notif_path = format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{APP_USER_MODEL_ID}"
+        );
+        if let Ok((nkey, _)) = root.create_subkey(&notif_path) {
+            let _ = nkey.set_value("ShowInActionCenter", &1u32);
+            let _ = nkey.set_value("Enabled", &1u32);
         }
         Ok(())
     }
@@ -83,6 +91,9 @@ mod win_toast {
     pub fn unregister_aumid_under_root(root: &RegKey) {
         let _ = root.delete_subkey_all(format!(
             "Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}"
+        ));
+        let _ = root.delete_subkey_all(format!(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\{APP_USER_MODEL_ID}"
         ));
     }
 
@@ -110,13 +121,16 @@ mod win_toast {
         F: Fn() + Send + Sync + 'static,
     {
         let logo = ensure_notification_logo_png();
-        let xml_str = build_toast_xml(title, body, logo.as_ref());
+        let xml_with_logo = build_toast_xml(title, body, logo.as_ref());
 
         let xml_doc = XmlDocument::new()
             .map_err(|e| anyhow::anyhow!("XmlDocument::new failed: {e}"))?;
-        xml_doc
-            .LoadXml(&HSTRING::from(xml_str))
-            .map_err(|e| anyhow::anyhow!("XmlDocument::LoadXml failed: {e}"))?;
+        if xml_doc.LoadXml(&HSTRING::from(&xml_with_logo)).is_err() {
+            let fallback_xml = build_toast_xml(title, body, None);
+            xml_doc
+                .LoadXml(&HSTRING::from(fallback_xml))
+                .map_err(|e| anyhow::anyhow!("XmlDocument::LoadXml fallback failed: {e}"))?;
+        }
 
         let toast = ToastNotification::CreateToastNotification(&xml_doc)
             .map_err(|e| anyhow::anyhow!("CreateToastNotification failed: {e}"))?;
