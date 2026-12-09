@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OutlookWeb Reader</title>
+<link rel="stylesheet" href="reader.css" />
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- Loading / Toast overlay -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- Main Offline Outlook 365 Reader Workspace -->
+    <div id="workspaceView" class="workspace-view hidden">
+      <!-- Left App Rail (Archive mode) -->
+      <aside id="appRail" class="app-rail hidden">
+        <button class="rail-btn active" data-kind="all" title="Tất cả mục" onclick="setKindFilter('all')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>
+          <span>Mail</span>
+        </button>
+        <button class="rail-btn" data-kind="calendar" title="Lịch hẹn & Cuộc họp" onclick="setKindFilter('calendar')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18"/></svg>
+          <span>Lịch</span>
+        </button>
+        <button class="rail-btn" data-kind="contact" title="Danh bạ (People)" onclick="setKindFilter('contact')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 20c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>
+          <span>Danh bạ</span>
+        </button>
+        <button class="rail-btn" data-kind="task" title="Công việc (Tasks)" onclick="setKindFilter('task')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          <span>To Do</span>
+        </button>
+        <button class="rail-btn" data-kind="note" title="Ghi chú (Sticky Notes)" onclick="setKindFilter('note')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h16v11l-5 5H4V4z"/><path d="M15 20v-5h5"/></svg>
+          <span>Ghi chú</span>
+        </button>
+      </aside>
+
+      <!-- Folder Pane (Archive mode) -->
+      <aside id="folderPane" class="folder-pane hidden">
+        <div class="pane-header">
+          <div id="archiveTitle" class="archive-title">Outlook Data File</div>
+          <div id="archiveBadge" class="archive-format">PST</div>
+        </div>
+        <div id="folderTree" class="folder-tree"></div>
+      </aside>
+
+      <!-- Item List Pane (Archive mode) -->
+      <section id="listPane" class="list-pane hidden">
+        <div class="list-toolbar">
+          <div class="search-box">
+            <input id="searchInput" type="text" placeholder="Tìm kiếm tiêu đề, người gửi..." onkeydown="if(event.key==='Enter') runSearch()" />
+            <button class="icon-btn" title="Tìm kiếm" onclick="runSearch()">&#x1F50D;</button>
+          </div>
+          <div class="filter-row">
+            <label class="chk-label"><input type="checkbox" id="chkGlobalSearch" /> Toàn bộ file</label>
+            <div class="filter-chips">
+              <button class="chip active" id="chipAll" onclick="setListFilter('all')">Tất cả</button>
+              <button class="chip" id="chipUnread" onclick="setListFilter('unread')">Chưa đọc</button>
+              <button class="chip" id="chipAtt" onclick="setListFilter('att')">Đính kèm</button>
+            </div>
+          </div>
+          <div id="listCount" class="list-count">0 mục</div>
+        </div>
+        <div id="itemList" class="item-list"></div>
+      </section>
+
+      <!-- Reading / Detail Pane -->
+      <main id="readingPane" class="reading-pane">
+        <div id="readingEmpty" class="reading-empty">
+          <div class="drop-card">
+            <svg viewBox="0 0 48 48" width="52" height="52" fill="none">
+              <rect x="6" y="10" width="36" height="28" rx="4" fill="#ebf3fc" stroke="#0f6cbd" stroke-width="2.5"/>
+              <path d="M8 14l16 12 16-12" stroke="#0f6cbd" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <h3>Kéo thả hoặc mở file Outlook tại đây</h3>
+            <p class="muted">Hỗ trợ đầy đủ <strong>.msg</strong>, <strong>.eml</strong>, <strong>.pst</strong> và <strong>.ost</strong> (Email, Lịch, Danh bạ, Công việc &amp; Ghi chú).</p>
+            <button class="f-btn primary" onclick="openFileDialog()">Chọn file từ máy tính (Ctrl+O)</button>
+          </div>
+        </div>
+        <div id="readingContent" class="reading-content hidden"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Raw Headers Modal -->
+  <div id="headersModal" class="modal hidden" onclick="if(event.target===this) closeHeadersModal()">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>Transport Headers / Raw Metadata</h3>
+        <button class="f-btn" onclick="closeHeadersModal()">Đóng</button>
+      </div>
+      <pre id="headersPre" class="headers-pre"></pre>
+    </div>
+  </div>
+
+  <script src="reader.js"></script>
+</body>
+</html>

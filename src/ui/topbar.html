@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OutlookWeb</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%;
+    height: 34px;
+    overflow: hidden;
+    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, sans-serif;
+    background: #eff3f8;
+    color: #242424;
+  }
+  .top-resize-grip {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    cursor: ns-resize;
+    z-index: 50;
+  }
+  .titlebar {
+    display: flex;
+    align-items: center;
+    height: 34px;
+    padding-left: 10px;
+    gap: 6px;
+    border-bottom: 1px solid #dfe3e8;
+    background: #eff3f8;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding-right: 4px;
+    cursor: default;
+    flex-shrink: 0;
+  }
+  .brand img {
+    width: 18px;
+    height: 18px;
+    display: block;
+    -webkit-user-drag: none;
+  }
+  .brand-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #1b1a19;
+    letter-spacing: -0.01em;
+  }
+  .sep {
+    width: 1px;
+    height: 16px;
+    background: #d2d7de;
+    flex-shrink: 0;
+    margin: 0 2px;
+  }
+  .menu-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: #323130;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+  .menu-btn:hover {
+    background: rgba(15, 108, 189, 0.1);
+    color: #0f6cbd;
+  }
+  .menu-btn.icon-only {
+    padding: 0 6px;
+    font-size: 13px;
+  }
+  .portal-select {
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #323130;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 0 4px;
+    cursor: pointer;
+    outline: none;
+    font-family: inherit;
+  }
+  .portal-select:hover {
+    background: rgba(15, 108, 189, 0.1);
+    color: #0f6cbd;
+  }
+  .portal-select option {
+    color: #242424;
+    background: #ffffff;
+  }
+  .tab-strip {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    max-width: 55vw;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 1;
+  }
+  .tab-strip::-webkit-scrollbar { display: none; }
+  .tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 25px;
+    padding: 0 9px;
+    border-radius: 5px;
+    background: transparent;
+    color: #484644;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid transparent;
+    max-width: 200px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+  .tab:hover {
+    background: rgba(0, 0, 0, 0.05);
+    color: #1b1a19;
+  }
+  .tab.active {
+    background: #ffffff;
+    color: #0f6cbd;
+    font-weight: 600;
+    border-color: #d6dce5;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  }
+  .tab .badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: #e1e8f0;
+    color: #484644;
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }
+  .tab.active .badge {
+    background: #e8f2fc;
+    color: #0f6cbd;
+  }
+  .tab .title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab .close-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.65;
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+  .tab .close-btn:hover {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.1);
+  }
+  .drag-spacer {
+    flex: 1;
+    min-width: 24px;
+    height: 100%;
+  }
+  .win-controls {
+    display: inline-flex;
+    align-items: center;
+    height: 34px;
+    flex-shrink: 0;
+  }
+  .win-btn {
+    width: 44px;
+    height: 34px;
+    border: none;
+    background: transparent;
+    color: #323130;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+  .win-btn:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
+  .win-btn.close:hover {
+    background: #c42b1c;
+    color: #ffffff;
+  }
+  .win-btn svg {
+    width: 11px;
+    height: 11px;
+  }
+</style>
+</head>
+<body>
+  <div class="top-resize-grip" onmousedown="startTopResize(event)"></div>
+  <div class="titlebar" id="titlebar">
+    <div class="brand" onmousedown="startDrag(event)" ondblclick="toggleMax()">
+      <img src="icon.png" alt="OutlookWeb" />
+      <span class="brand-name">OutlookWeb</span>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="menu-group">
+      <button class="menu-btn" title="Mở file .msg, .eml, .pst, .ost (Ctrl+O)" onclick="send({cmd:'open_file_dialog'})">Mở file</button>
+      <select class="portal-select" id="ms365Mode" title="Chọn tài khoản Outlook Online" onchange="switchMs365Portal(this.value)">
+        <option value="office365">Office 365</option>
+        <option value="outlook_live">Outlook.com</option>
+      </select>
+      <button class="menu-btn icon-only" title="Tải lại trang" onclick="send({cmd:'reload_ms365'})">&#x21bb;</button>
+    </div>
+
+    <div class="sep"></div>
+
+    <div class="tab-strip" id="tabStrip">
+      <div class="tab active" onclick="selectTab('ms365')">
+        <span class="badge">365</span>
+        <span class="title">Outlook 365</span>
+      </div>
+    </div>
+
+    <div class="drag-spacer" onmousedown="startDrag(event)" ondblclick="toggleMax()"></div>
+
+    <div class="win-controls">
+      <button class="win-btn" title="Thu nhỏ" onclick="send({cmd:'win_minimize'})">
+        <svg viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button class="win-btn" id="btnMax" title="Phóng to / Khôi phục" onclick="toggleMax()">
+        <svg id="iconMax" viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button class="win-btn close" title="Ẩn xuống khay hệ thống (Thoát hẳn ở menu khay hệ thống)" onclick="send({cmd:'win_close'})">
+        <svg viewBox="0 0 12 12"><path d="M2.2 2.2L9.8 9.8M9.8 2.2L2.2 9.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </div>
+
+<script>
+  function send(msg) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function startDrag(ev) {
+    if (ev.button !== 0) return;
+    if (ev.detail === 2) return; // let ondblclick handle maximize
+    send({ cmd: 'win_drag' });
+  }
+
+  function startTopResize(ev) {
+    if (ev.button !== 0) return;
+    ev.stopPropagation();
+    send({ cmd: 'win_resize_north' });
+  }
+
+  function toggleMax() {
+    send({ cmd: 'win_toggle_maximize' });
+  }
+
+  function selectTab(tabId) {
+    send({ cmd: 'select_tab', tab_id: tabId });
+  }
+
+  function closeTab(ev, tabId) {
+    ev.stopPropagation();
+    send({ cmd: 'close_tab', tab_id: tabId });
+  }
+
+  function switchMs365Portal(portal) {
+    send({ cmd: 'switch_ms365_portal', portal });
+  }
+
+  window.__updateTopBar = function(state) {
+    const strip = document.getElementById('tabStrip');
+    const portalSel = document.getElementById('ms365Mode');
+    if (portalSel && state.ms365Portal) {
+      portalSel.value = state.ms365Portal;
+    }
+
+    const iconMax = document.getElementById('iconMax');
+    if (iconMax) {
+      if (state.isMaximized) {
+        iconMax.innerHTML = '<rect x="1.8" y="3.4" width="6.8" height="6.8" fill="none" stroke="currentColor" stroke-width="1.15"/><path d="M3.6 3.4V1.8H10.2V8.4H8.6" fill="none" stroke="currentColor" stroke-width="1.15"/>';
+      } else {
+        iconMax.innerHTML = '<rect x="2" y="2" width="8" height="8" fill="none" stroke="currentColor" stroke-width="1.2"/>';
+      }
+    }
+
+    let html = `
+      <div class="tab ${state.activeTab === 'ms365' ? 'active' : ''}" onclick="selectTab('ms365')" title="Microsoft 365 Outlook Web">
+        <span class="badge">365</span>
+        <span class="title">Outlook 365</span>
+      </div>
+    `;
+
+    for (const t of (state.tabs || [])) {
+      const active = state.activeTab === t.tab_id ? 'active' : '';
+      const escTitle = escapeHtml(t.title || t.file_path);
+      const escPath = escapeHtml(t.file_path || '');
+      const ext = escapeHtml((t.extension || 'FILE').toUpperCase());
+      html += `
+        <div class="tab ${active}" onclick="selectTab('${t.tab_id}')" title="${escPath}">
+          <span class="badge">${ext}</span>
+          <span class="title">${escTitle}</span>
+          <button class="close-btn" title="Đóng tab" onclick="closeTab(event, '${t.tab_id}')">&times;</button>
+        </div>
+      `;
+    }
+    strip.innerHTML = html;
+  };
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      send({ cmd: 'open_file_dialog' });
+    }
+  });
+
+  send({ cmd: 'topbar_ready' });
+</script>
+</body>
+</html>

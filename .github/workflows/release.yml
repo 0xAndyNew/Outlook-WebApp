@@ -1,0 +1,51 @@
+name: Build & Release OutlookWeb
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run automated tests
+        shell: pwsh
+        run: cargo test -- --nocapture
+
+      - name: Build OutlookWeb.exe and OutlookWebSetup.exe
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+
+      - name: Upload OutlookWebSetup.exe to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "OutlookWeb ${{ github.ref_name }}"
+          body: |
+            ## OutlookWeb ${{ github.ref_name }} (Windows 10 / 11)
+
+            - Tích hợp trực tiếp **Microsoft 365 Outlook Web** (`outlook.office.com` / `outlook.live.com`) trên thanh tiêu đề gọn **34px**, ẩn cột ứng dụng trái tối ưu không gian đọc mail.
+            - Đọc Offline đầy đủ **`.msg`**, **`.eml`**, **`.pst`** và **`.ost`** (Mail, Calendar, Contacts, Tasks & Notes, ảnh inline `cid:`, file đính kèm, xuất `.ics`/`.vcf`/`.eml`).
+            - Chạy nền & thu nhỏ xuống **Windows System Tray**.
+            - Tự động khai báo với Windows (`HKCU`) & hỗ trợ cài đặt / gỡ cài đặt chuẩn Windows (**Installed Apps**).
+
+            ### Hướng dẫn cài đặt
+            Tải về và chạy **`OutlookWebSetup.exe`** (không cần quyền Admin).
+          files: |
+            dist/OutlookWebSetup.exe

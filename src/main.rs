@@ -1,0 +1,1111 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use outlook_web::models::{
+    ArchiveInfo, LocalTabSummary, OutlookItemKind, ParsedDocument, TabKind,
+};
+use outlook_web::parsers::mapi_props::{export_item_to_eml, export_item_to_ics, export_item_to_vcf};
+use outlook_web::parsers::pst_worker::PstWorkerHandle;
+use outlook_web::parsers::{FileFormat, detect_format_from_path, parse_single_file};
+use outlook_web::single_instance::{self, InstanceState, app_data_dir};
+use outlook_web::ui;
+use outlook_web::windows_integration;
+
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use tao::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+#[cfg(windows)]
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, ResizeDirection, WindowBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use wry::{DragDropEvent, NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
+
+const TOPBAR_HEIGHT: f64 = 34.0;
+const RESIZE_BORDER: f64 = 4.0;
+const OFFICE365_URL: &str = "https://outlook.office.com/mail/";
+const OUTLOOK_LIVE_URL: &str = "https://outlook.live.com/mail/";
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum IpcCommand {
+    TopbarReady,
+    ReaderReady,
+    SelectTab {
+        tab_id: String,
+    },
+    CloseTab {
+        tab_id: String,
+    },
+    SwitchMs365Portal {
+        portal: String,
+    },
+    ReloadMs365,
+    OpenFileDialog,
+    WinDrag,
+    WinResizeNorth,
+    WinMinimize,
+    WinToggleMaximize,
+    WinClose,
+    PstListFolder {
+        tab_id: String,
+        folder_id: String,
+        query: Option<String>,
+        kind_filter: Option<OutlookItemKind>,
+    },
+    PstSearchArchive {
+        tab_id: String,
+        query: String,
+        kind_filter: Option<OutlookItemKind>,
+    },
+    PstGetItem {
+        tab_id: String,
+        item_id: String,
+    },
+    SaveAttachment {
+        tab_id: String,
+        item_id: Option<String>,
+        att_id: String,
+    },
+    OpenEmbeddedAttachment {
+        tab_id: String,
+        item_id: Option<String>,
+        att_id: String,
+    },
+    ExportItem {
+        tab_id: String,
+        item_id: Option<String>,
+        format: String,
+    },
+}
+
+enum UserEvent {
+    Ipc(IpcCommand),
+    OpenFiles(Vec<PathBuf>),
+    TrayIcon(TrayIconEvent),
+    TrayMenu(MenuEvent),
+}
+
+enum OpenTabData {
+    SingleFile(ParsedDocument),
+    Archive(ArchiveInfo),
+}
+
+struct OpenTab {
+    summary: LocalTabSummary,
+    data: OpenTabData,
+}
+
+struct AppState {
+    active_tab: String, // "ms365" | tab_id
+    ms365_portal: String,
+    tabs: Vec<OpenTab>,
+    pst_worker: PstWorkerHandle,
+    reader_ready: bool,
+    pending_files: Vec<PathBuf>,
+}
+
+impl AppState {
+    fn new(initial_files: Vec<PathBuf>) -> Self {
+        Self {
+            active_tab: "ms365".to_string(),
+            ms365_portal: "office365".to_string(),
+            tabs: Vec::new(),
+            pst_worker: PstWorkerHandle::spawn(),
+            reader_ready: false,
+            pending_files: initial_files,
+        }
+    }
+
+    fn find_tab(&self, tab_id: &str) -> Option<&OpenTab> {
+        self.tabs.iter().find(|t| t.summary.tab_id == tab_id)
+    }
+}
+
+fn is_supported_outlook_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "msg" | "eml" | "pst" | "ost"))
+        .unwrap_or(false)
+}
+
+fn is_microsoft_internal_url(url: &str) -> bool {
+    let low = url.to_ascii_lowercase();
+    if low.starts_with("about:") || low.starts_with("blob:") || low.starts_with("javascript:") {
+        return true;
+    }
+    let hosts = [
+        "outlook.office.com",
+        "outlook.office365.com",
+        "outlook.live.com",
+        "outlook.cloud.microsoft",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "login.microsoft.com",
+        "account.microsoft.com",
+        "account.live.com",
+        "aadcdn.msauth.net",
+        "m365.cloud.microsoft",
+        "www.office.com",
+        "office.com",
+    ];
+    hosts.iter().any(|h| low.contains(h))
+}
+
+fn load_window_icon() -> Option<Icon> {
+    Icon::from_rgba(ui::ICON_32_RGBA.to_vec(), 32, 32).ok()
+}
+
+fn load_taskbar_icon() -> Option<Icon> {
+    Icon::from_rgba(ui::ICON_128_RGBA.to_vec(), 128, 128).ok()
+}
+
+fn calc_bounds(inner_size: PhysicalSize<u32>, scale_factor: f64, is_maximized: bool) -> (Rect, Rect) {
+    let logical_w = (inner_size.width as f64 / scale_factor).max(320.0);
+    let logical_h = (inner_size.height as f64 / scale_factor).max(240.0);
+    // Leave a 4px inset on left/right/bottom when windowed so native Windows edge resize works cleanly
+    let edge = if is_maximized { 0.0 } else { RESIZE_BORDER };
+    let usable_w = (logical_w - edge * 2.0).max(300.0);
+    let content_h = (logical_h - TOPBAR_HEIGHT - edge).max(100.0);
+
+    let topbar_rect = Rect {
+        position: LogicalPosition::new(edge, 0.0).into(),
+        size: LogicalSize::new(usable_w, TOPBAR_HEIGHT).into(),
+    };
+    let content_rect = Rect {
+        position: LogicalPosition::new(edge, TOPBAR_HEIGHT).into(),
+        size: LogicalSize::new(usable_w, content_h).into(),
+    };
+    (topbar_rect, content_rect)
+}
+
+fn sync_topbar(topbar_wv: &WebView, state: &AppState, is_maximized: bool) {
+    let payload = serde_json::json!({
+        "activeTab": state.active_tab,
+        "tabs": state.tabs.iter().map(|t| &t.summary).collect::<Vec<_>>(),
+        "ms365Portal": state.ms365_portal,
+        "isMaximized": is_maximized,
+    });
+    let js = format!(
+        "window.__updateTopBar && window.__updateTopBar({});",
+        payload
+    );
+    let _ = topbar_wv.evaluate_script(&js);
+}
+
+fn push_toast(reader_wv: &WebView, message: &str, is_error: bool) {
+    let msg_json = serde_json::to_string(message).unwrap_or_else(|_| "\"\"".to_string());
+    let js = format!(
+        "window.__showToast && window.__showToast({}, {});",
+        msg_json, is_error
+    );
+    let _ = reader_wv.evaluate_script(&js);
+}
+
+fn show_active_view(
+    window: &tao::window::Window,
+    ms365_wv: &WebView,
+    reader_wv: &WebView,
+    topbar_wv: &WebView,
+    state: &AppState,
+) {
+    sync_topbar(topbar_wv, state, window.is_maximized());
+    if state.active_tab == "ms365" {
+        let _ = reader_wv.set_visible(false);
+        let _ = ms365_wv.set_visible(true);
+        return;
+    }
+
+    let _ = ms365_wv.set_visible(false);
+    let _ = reader_wv.set_visible(true);
+
+    if let Some(tab) = state.find_tab(&state.active_tab) {
+        let tab_id_json = serde_json::to_string(&tab.summary.tab_id).unwrap();
+        match &tab.data {
+            OpenTabData::SingleFile(doc) => {
+                if let Ok(detail_json) = serde_json::to_string(&doc.detail) {
+                    let _ = reader_wv.evaluate_script(&format!(
+                        "window.__showSingleFile && window.__showSingleFile({}, {});",
+                        tab_id_json, detail_json
+                    ));
+                }
+            }
+            OpenTabData::Archive(arch) => {
+                if let Ok(arch_json) = serde_json::to_string(arch) {
+                    let _ = reader_wv.evaluate_script(&format!(
+                        "window.__showArchive && window.__showArchive({}, {});",
+                        tab_id_json, arch_json
+                    ));
+                }
+            }
+        }
+    } else {
+        let _ = reader_wv.evaluate_script("window.__showEmpty && window.__showEmpty();");
+    }
+}
+
+fn open_paths_in_app(
+    paths: Vec<PathBuf>,
+    state: &mut AppState,
+    window: &tao::window::Window,
+    ms365_wv: &WebView,
+    reader_wv: &WebView,
+    topbar_wv: &WebView,
+) {
+    let mut last_opened_tab: Option<String> = None;
+
+    for path in paths {
+        if !path.exists() {
+            push_toast(reader_wv, &format!("Không tìm thấy file: {}", path.display()), true);
+            continue;
+        }
+
+        // Reuse existing tab if the exact same file path is already open
+        let canonical_str = path.display().to_string();
+        if let Some(existing) = state
+            .tabs
+            .iter()
+            .find(|t| t.summary.file_path.eq_ignore_ascii_case(&canonical_str))
+        {
+            last_opened_tab = Some(existing.summary.tab_id.clone());
+            continue;
+        }
+
+        let format = match detect_format_from_path(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                push_toast(reader_wv, &format!("Lỗi mở file: {e}"), true);
+                continue;
+            }
+        };
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(match format {
+                FileFormat::PstOst => "pst",
+                FileFormat::Msg => "msg",
+                FileFormat::Eml => "eml",
+            })
+            .to_ascii_lowercase();
+
+        let fallback_title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("File")
+            .to_string();
+
+        match format {
+            FileFormat::PstOst => match state.pst_worker.open_archive(path.clone()) {
+                Ok(arch) => {
+                    let tab_id = format!("tab_{}", uuid::Uuid::new_v4().simple());
+                    let title = if arch.display_name.trim().is_empty() {
+                        fallback_title
+                    } else {
+                        arch.display_name.clone()
+                    };
+                    state.tabs.push(OpenTab {
+                        summary: LocalTabSummary {
+                            tab_id: tab_id.clone(),
+                            title,
+                            file_path: canonical_str,
+                            extension: ext,
+                            kind: TabKind::Archive,
+                        },
+                        data: OpenTabData::Archive(arch),
+                    });
+                    last_opened_tab = Some(tab_id);
+                }
+                Err(e) => {
+                    state.active_tab = state
+                        .tabs
+                        .last()
+                        .map(|t| t.summary.tab_id.clone())
+                        .unwrap_or_else(|| "empty".to_string());
+                    show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+                    push_toast(reader_wv, &format!("Không đọc được file PST/OST: {e}"), true);
+                }
+            },
+            FileFormat::Msg | FileFormat::Eml => match parse_single_file(&path) {
+                Ok(doc) => {
+                    let tab_id = format!("tab_{}", uuid::Uuid::new_v4().simple());
+                    let title = if !doc.detail.subject.trim().is_empty()
+                        && doc.detail.subject != "(Không có tiêu đề)"
+                    {
+                        doc.detail.subject.clone()
+                    } else {
+                        fallback_title
+                    };
+                    state.tabs.push(OpenTab {
+                        summary: LocalTabSummary {
+                            tab_id: tab_id.clone(),
+                            title,
+                            file_path: canonical_str,
+                            extension: ext,
+                            kind: TabKind::SingleFile,
+                        },
+                        data: OpenTabData::SingleFile(doc),
+                    });
+                    last_opened_tab = Some(tab_id);
+                }
+                Err(e) => {
+                    push_toast(reader_wv, &format!("Không đọc được file: {e}"), true);
+                }
+            },
+        }
+    }
+
+    if let Some(tab_id) = last_opened_tab {
+        state.active_tab = tab_id;
+        show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+    } else {
+        sync_topbar(topbar_wv, state, window.is_maximized());
+    }
+}
+
+fn attach_ipc_handler(proxy: EventLoopProxy<UserEvent>) -> impl Fn(http::Request<String>) + 'static {
+    move |req: http::Request<String>| {
+        if let Ok(cmd) = serde_json::from_str::<IpcCommand>(req.body()) {
+            let _ = proxy.send_event(UserEvent::Ipc(cmd));
+        }
+    }
+}
+
+fn build_local_protocol_handler(
+) -> impl Fn(wry::WebViewId, http::Request<Vec<u8>>) -> http::Response<std::borrow::Cow<'static, [u8]>>
++ 'static {
+    move |_id, req| {
+        let path = req.uri().path();
+        let (mime, bytes) = ui::serve_asset(path);
+        http::Response::builder()
+            .header("Content-Type", mime)
+            .header("Cache-Control", "no-store")
+            .body(std::borrow::Cow::Borrowed(bytes))
+            .unwrap()
+    }
+}
+
+const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
+(function() {
+  const OUTLOOK_HOSTS = [
+    'outlook.office.com',
+    'outlook.office365.com',
+    'outlook.live.com',
+    'outlook.cloud.microsoft'
+  ];
+  if (!OUTLOOK_HOSTS.some(h => location.hostname === h || location.hostname.endsWith('.' + h))) {
+    return;
+  }
+
+  let isHidden = true;
+  let railEl = null;
+  let railParent = null;
+  let origGridCols = null;
+
+  function findLeftRail() {
+    const direct = document.querySelector(
+      '#LeftRail, [data-app-section="NavigationBar"], [data-testid="LeftRail"]'
+    );
+    if (direct) {
+      const r = direct.getBoundingClientRect();
+      if (r.width <= 84) return direct;
+    }
+
+    const anchors = document.querySelectorAll(
+      'button[aria-label="More apps"], button[aria-label="Ứng dụng khác"], ' +
+      'button[aria-label="Calendar"], button[aria-label="Lịch"], ' +
+      'a[aria-label="OneDrive"], button[aria-label="OneDrive"], ' +
+      'button[aria-label="Mail"], button[aria-label="Thư"], ' +
+      '[role="navigation"] button[aria-label]'
+    );
+
+    for (const btn of anchors) {
+      const br = btn.getBoundingClientRect();
+      if (br.width === 0 || br.left > 60) continue;
+      let el = btn.parentElement;
+      let candidate = null;
+      while (el && el !== document.body && el !== document.documentElement) {
+        const r = el.getBoundingClientRect();
+        if (r.left <= 8 && r.width >= 36 && r.width <= 76 && r.height >= 240) {
+          candidate = el;
+        } else if (r.width > 120) {
+          break;
+        }
+        el = el.parentElement;
+      }
+      if (candidate) return candidate;
+    }
+    return null;
+  }
+
+  function applyRailState() {
+    if (!railEl || !document.contains(railEl)) {
+      railEl = findLeftRail();
+      railParent = railEl ? railEl.parentElement : null;
+      origGridCols = null;
+    }
+    if (!railEl) return;
+
+    if (isHidden) {
+      railEl.style.setProperty('display', 'none', 'important');
+      if (railParent) {
+        const cs = getComputedStyle(railParent);
+        if (cs.display === 'grid' && cs.gridTemplateColumns) {
+          const cols = cs.gridTemplateColumns.trim().split(/\s+/);
+          const firstPx = parseFloat(cols[0]);
+          if (cols.length >= 2 && firstPx >= 36 && firstPx <= 76) {
+            if (origGridCols === null) origGridCols = railParent.style.gridTemplateColumns || '';
+            cols[0] = '0px';
+            railParent.style.setProperty('grid-template-columns', cols.join(' '), 'important');
+          }
+        }
+      }
+    } else {
+      railEl.style.removeProperty('display');
+      if (railParent && origGridCols !== null) {
+        if (origGridCols) {
+          railParent.style.gridTemplateColumns = origGridCols;
+        } else {
+          railParent.style.removeProperty('grid-template-columns');
+        }
+      }
+    }
+  }
+
+  window.__setMs365LeftRailHidden = function(hide) {
+    isHidden = !!hide;
+    applyRailState();
+  };
+
+  function boot() {
+    applyRailState();
+    if (document.body) {
+      const obs = new MutationObserver(() => applyRailState());
+      obs.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+  setInterval(applyRailState, 1200);
+})();
+"#;
+
+fn restore_window_from_tray(window: &tao::window::Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    window.set_focus();
+}
+
+fn hide_window_to_tray(window: &tao::window::Window) {
+    window.set_visible(false);
+}
+
+fn main() -> wry::Result<()> {
+    // Handle Windows standard Uninstall command (`OutlookWeb.exe --uninstall [--quiet]`)
+    #[cfg(windows)]
+    {
+        let args_lower: Vec<String> = std::env::args()
+            .skip(1)
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+        if args_lower.iter().any(|a| a == "--uninstall" || a == "/uninstall") {
+            let quiet = args_lower
+                .iter()
+                .any(|a| a == "--quiet" || a == "/s" || a == "--silent");
+            let _ = windows_integration::run_uninstaller(quiet);
+            return Ok(());
+        }
+    }
+
+    let start_in_tray = std::env::args().skip(1).any(|a| {
+        let low = a.to_ascii_lowercase();
+        low == "--tray" || low == "--minimized"
+    });
+
+    // Collect any files passed via CLI (e.g. double-clicking a .msg/.eml/.pst/.ost in Explorer)
+    let cli_files: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter(|a| {
+            let s = a.to_string_lossy();
+            !s.starts_with("--")
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy_ipc = event_loop.create_proxy();
+
+    // Enforce Single-Instance: forward files to existing window if already running
+    let _single_instance_guard = match single_instance::acquire_or_forward(&cli_files, move |paths| {
+        let _ = proxy_ipc.send_event(UserEvent::OpenFiles(paths));
+    }) {
+        InstanceState::ForwardedToExisting => {
+            return Ok(());
+        }
+        InstanceState::Primary(guard) => guard,
+    };
+
+    // Auto-register silently with Windows Registry (HKCU, no Admin required) on startup
+    let _ = windows_integration::ensure_registered_on_startup();
+
+    // Setup Windows System Tray icon & context menu
+    let menu_id_show = MenuId::new("tray_show");
+    let menu_id_open = MenuId::new("tray_open_file");
+    let menu_id_hide = MenuId::new("tray_hide");
+    let menu_id_quit = MenuId::new("tray_quit");
+
+    let tray_menu = Menu::new();
+    let item_show = MenuItem::with_id(menu_id_show.clone(), "Mở OutlookWeb", true, None);
+    let item_open = MenuItem::with_id(
+        menu_id_open.clone(),
+        "Mở file (.msg, .eml, .pst, .ost)...",
+        true,
+        None,
+    );
+    let item_hide = MenuItem::with_id(menu_id_hide.clone(), "Ẩn xuống khay hệ thống", true, None);
+    let item_quit = MenuItem::with_id(menu_id_quit.clone(), "Thoát hẳn OutlookWeb", true, None);
+    let _ = tray_menu.append_items(&[
+        &item_show,
+        &item_open,
+        &PredefinedMenuItem::separator(),
+        &item_hide,
+        &PredefinedMenuItem::separator(),
+        &item_quit,
+    ]);
+
+    let proxy_tray = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |ev| {
+        let _ = proxy_tray.send_event(UserEvent::TrayIcon(ev));
+    }));
+    let proxy_menu = event_loop.create_proxy();
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev| {
+        let _ = proxy_menu.send_event(UserEvent::TrayMenu(ev));
+    })));
+
+    let tray_icon_img = tray_icon::Icon::from_rgba(ui::ICON_32_RGBA.to_vec(), 32, 32).ok();
+    let mut tray_builder = TrayIconBuilder::new()
+        .with_menu(Box::new(tray_menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("OutlookWeb — Microsoft 365 & Outlook Reader");
+    if let Some(icon) = tray_icon_img {
+        tray_builder = tray_builder.with_icon(icon);
+    }
+    let mut tray_icon = tray_builder.build().ok();
+
+    let mut wb = WindowBuilder::new()
+        .with_title("OutlookWeb")
+        .with_decorations(false)
+        .with_visible(!start_in_tray || !cli_files.is_empty())
+        .with_inner_size(LogicalSize::new(1380.0, 860.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 600.0));
+    if let Some(icon) = load_window_icon() {
+        wb = wb.with_window_icon(Some(icon));
+    }
+    #[cfg(windows)]
+    {
+        wb = wb.with_undecorated_shadow(true);
+        if let Some(tb_icon) = load_taskbar_icon() {
+            wb = wb.with_taskbar_icon(Some(tb_icon));
+        }
+    }
+    let window = wb.build(&event_loop).expect("Không tạo được cửa sổ chính");
+
+    let profile_dir = app_data_dir().join("webview2_profile");
+    let mut web_context = WebContext::new(Some(profile_dir));
+
+    let (topbar_rect, content_rect) =
+        calc_bounds(window.inner_size(), window.scale_factor(), window.is_maximized());
+
+    // 1. Top Shell Bar WebView (44px)
+    let topbar_wv = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_custom_protocol("outlooklocal".into(), build_local_protocol_handler())
+        .with_url("http://outlooklocal.localhost/topbar.html")
+        .with_bounds(topbar_rect)
+        .with_ipc_handler(attach_ipc_handler(event_loop.create_proxy()))
+        .build_as_child(&window)?;
+
+    // 2. Microsoft 365 Outlook Web (Real Outlook Office 365 UI)
+    let proxy_ms365_drop = event_loop.create_proxy();
+    let ms365_wv = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(OFFICE365_URL)
+        .with_initialization_script(MS365_HIDE_LEFT_RAIL_JS)
+        .with_bounds(content_rect)
+        .with_new_window_req_handler(|url, _features| {
+            if is_microsoft_internal_url(&url) {
+                NewWindowResponse::Allow
+            } else {
+                let _ = windows_integration::open_external_url(&url);
+                NewWindowResponse::Deny
+            }
+        })
+        .with_drag_drop_handler(move |ev| {
+            if let DragDropEvent::Drop { paths, .. } = ev {
+                let outlook_files: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| is_supported_outlook_file(p))
+                    .collect();
+                if !outlook_files.is_empty() {
+                    let _ = proxy_ms365_drop.send_event(UserEvent::OpenFiles(outlook_files));
+                    return true;
+                }
+            }
+            false
+        })
+        .build_as_child(&window)?;
+
+    // 3. Offline Outlook Reader WebView (.msg, .eml, .pst, .ost + Settings)
+    let proxy_reader_drop = event_loop.create_proxy();
+    let reader_wv = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_custom_protocol("outlooklocal".into(), build_local_protocol_handler())
+        .with_url("http://outlooklocal.localhost/reader.html")
+        .with_bounds(content_rect)
+        .with_visible(false)
+        .with_ipc_handler(attach_ipc_handler(event_loop.create_proxy()))
+        .with_new_window_req_handler(|url, _features| {
+            if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+                let _ = windows_integration::open_external_url(&url);
+            }
+            NewWindowResponse::Deny
+        })
+        .with_drag_drop_handler(move |ev| {
+            if let DragDropEvent::Drop { paths, .. } = ev {
+                let outlook_files: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|p| is_supported_outlook_file(p))
+                    .collect();
+                if !outlook_files.is_empty() {
+                    let _ = proxy_reader_drop.send_event(UserEvent::OpenFiles(outlook_files));
+                    return true;
+                }
+            }
+            false
+        })
+        .build_as_child(&window)?;
+
+    let mut state = AppState::new(cli_files);
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                // Hide to Windows System Tray instead of quitting so MS365 stays active in background
+                hide_window_to_tray(&window);
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(new_size),
+                ..
+            } => {
+                let is_max = window.is_maximized();
+                let (tb, ct) = calc_bounds(new_size, window.scale_factor(), is_max);
+                let _ = topbar_wv.set_bounds(tb);
+                let _ = ms365_wv.set_bounds(ct);
+                let _ = reader_wv.set_bounds(ct);
+                sync_topbar(&topbar_wv, &state, is_max);
+            }
+            Event::UserEvent(UserEvent::OpenFiles(paths)) => {
+                restore_window_from_tray(&window);
+                if !paths.is_empty() {
+                    if state.reader_ready {
+                        open_paths_in_app(
+                            paths,
+                            &mut state,
+                            &window,
+                            &ms365_wv,
+                            &reader_wv,
+                            &topbar_wv,
+                        );
+                    } else {
+                        state.pending_files.extend(paths);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::TrayIcon(ev)) => match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    if window.is_visible() && !window.is_minimized() {
+                        hide_window_to_tray(&window);
+                    } else {
+                        restore_window_from_tray(&window);
+                    }
+                }
+                _ => {}
+            },
+            Event::UserEvent(UserEvent::TrayMenu(ev)) => {
+                if ev.id == menu_id_show {
+                    restore_window_from_tray(&window);
+                } else if ev.id == menu_id_hide {
+                    hide_window_to_tray(&window);
+                } else if ev.id == menu_id_open {
+                    restore_window_from_tray(&window);
+                    handle_ipc_command(
+                        IpcCommand::OpenFileDialog,
+                        &mut state,
+                        &window,
+                        &ms365_wv,
+                        &reader_wv,
+                        &topbar_wv,
+                    );
+                } else if ev.id == menu_id_quit {
+                    // Drop tray icon cleanly so Windows removes it immediately on exit
+                    tray_icon.take();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::Ipc(cmd)) => {
+                if matches!(cmd, IpcCommand::WinClose) {
+                    hide_window_to_tray(&window);
+                } else {
+                    handle_ipc_command(
+                        cmd,
+                        &mut state,
+                        &window,
+                        &ms365_wv,
+                        &reader_wv,
+                        &topbar_wv,
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn handle_ipc_command(
+    cmd: IpcCommand,
+    state: &mut AppState,
+    window: &tao::window::Window,
+    ms365_wv: &WebView,
+    reader_wv: &WebView,
+    topbar_wv: &WebView,
+) {
+    match cmd {
+        IpcCommand::TopbarReady => {
+            sync_topbar(topbar_wv, state, window.is_maximized());
+        }
+        IpcCommand::ReaderReady => {
+            state.reader_ready = true;
+            if !state.pending_files.is_empty() {
+                let queued = std::mem::take(&mut state.pending_files);
+                open_paths_in_app(queued, state, window, ms365_wv, reader_wv, topbar_wv);
+            }
+        }
+        IpcCommand::SelectTab { tab_id } => {
+            state.active_tab = tab_id;
+            show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+        }
+        IpcCommand::CloseTab { tab_id } => {
+            if let Some(pos) = state.tabs.iter().position(|t| t.summary.tab_id == tab_id) {
+                let removed = state.tabs.remove(pos);
+                if let OpenTabData::Archive(arch) = removed.data {
+                    state.pst_worker.close_archive(arch.store_id);
+                }
+                if state.active_tab == tab_id {
+                    state.active_tab = state
+                        .tabs
+                        .last()
+                        .map(|t| t.summary.tab_id.clone())
+                        .unwrap_or_else(|| "ms365".to_string());
+                }
+                show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+            }
+        }
+        IpcCommand::SwitchMs365Portal { portal } => {
+            let url = if portal == "outlook_live" {
+                state.ms365_portal = "outlook_live".to_string();
+                OUTLOOK_LIVE_URL
+            } else {
+                state.ms365_portal = "office365".to_string();
+                OFFICE365_URL
+            };
+            let _ = ms365_wv.load_url(url);
+            state.active_tab = "ms365".to_string();
+            show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+        }
+        IpcCommand::ReloadMs365 => {
+            let _ = ms365_wv.reload();
+        }
+        IpcCommand::WinDrag => {
+            let _ = window.drag_window();
+        }
+        IpcCommand::WinResizeNorth => {
+            let _ = window.drag_resize_window(ResizeDirection::North);
+        }
+        IpcCommand::WinMinimize => {
+            window.set_minimized(true);
+        }
+        IpcCommand::WinToggleMaximize => {
+            let next = !window.is_maximized();
+            window.set_maximized(next);
+            let (tb, ct) = calc_bounds(window.inner_size(), window.scale_factor(), next);
+            let _ = topbar_wv.set_bounds(tb);
+            let _ = ms365_wv.set_bounds(ct);
+            let _ = reader_wv.set_bounds(ct);
+            sync_topbar(topbar_wv, state, next);
+        }
+        IpcCommand::WinClose => {}
+        IpcCommand::OpenFileDialog => {
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("Mở file Outlook (.msg, .eml, .pst, .ost)")
+                .add_filter("Tất cả file Outlook & Email", &["msg", "eml", "pst", "ost"])
+                .add_filter("Outlook Data Files (.pst, .ost)", &["pst", "ost"])
+                .add_filter("Outlook Messages (.msg)", &["msg"])
+                .add_filter("Email Messages (.eml)", &["eml"])
+                .pick_files()
+            {
+                open_paths_in_app(files, state, window, ms365_wv, reader_wv, topbar_wv);
+            }
+        }
+        IpcCommand::PstListFolder {
+            tab_id,
+            folder_id,
+            query,
+            kind_filter,
+        } => {
+            if let Some(OpenTab {
+                data: OpenTabData::Archive(arch),
+                ..
+            }) = state.find_tab(&tab_id)
+            {
+                match state.pst_worker.list_folder_items(
+                    arch.store_id.clone(),
+                    folder_id.clone(),
+                    query,
+                    kind_filter,
+                ) {
+                    Ok(items) => {
+                        if let Ok(items_json) = serde_json::to_string(&items) {
+                            let fid_json = serde_json::to_string(&folder_id).unwrap();
+                            let _ = reader_wv.evaluate_script(&format!(
+                                "window.__setFolderItems && window.__setFolderItems({}, {});",
+                                fid_json, items_json
+                            ));
+                        }
+                    }
+                    Err(e) => push_toast(reader_wv, &format!("Lỗi đọc thư mục: {e}"), true),
+                }
+            }
+        }
+        IpcCommand::PstSearchArchive {
+            tab_id,
+            query,
+            kind_filter,
+        } => {
+            if let Some(OpenTab {
+                data: OpenTabData::Archive(arch),
+                ..
+            }) = state.find_tab(&tab_id)
+            {
+                match state
+                    .pst_worker
+                    .search_archive(arch.store_id.clone(), query, kind_filter, 500)
+                {
+                    Ok(items) => {
+                        if let Ok(items_json) = serde_json::to_string(&items) {
+                            let _ = reader_wv.evaluate_script(&format!(
+                                "window.__setFolderItems && window.__setFolderItems(null, {});",
+                                items_json
+                            ));
+                        }
+                    }
+                    Err(e) => push_toast(reader_wv, &format!("Lỗi tìm kiếm: {e}"), true),
+                }
+            }
+        }
+        IpcCommand::PstGetItem { tab_id, item_id } => {
+            if let Some(OpenTab {
+                data: OpenTabData::Archive(arch),
+                ..
+            }) = state.find_tab(&tab_id)
+            {
+                match state
+                    .pst_worker
+                    .get_item_detail(arch.store_id.clone(), item_id)
+                {
+                    Ok(detail) => {
+                        if let Ok(json) = serde_json::to_string(&detail) {
+                            let _ = reader_wv.evaluate_script(&format!(
+                                "window.__setArchiveItemDetail && window.__setArchiveItemDetail({});",
+                                json
+                            ));
+                        }
+                    }
+                    Err(e) => push_toast(reader_wv, &format!("Lỗi đọc nội dung mục: {e}"), true),
+                }
+            }
+        }
+        IpcCommand::SaveAttachment {
+            tab_id,
+            item_id,
+            att_id,
+        } => {
+            let att_res = resolve_attachment(state, &tab_id, item_id.as_deref(), &att_id);
+            match att_res {
+                Ok(att) => {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Lưu file đính kèm")
+                        .set_file_name(&att.meta.filename)
+                        .save_file()
+                    {
+                        match std::fs::write(&dest, &att.bytes) {
+                            Ok(_) => push_toast(
+                                reader_wv,
+                                &format!("Đã lưu file đính kèm: {}", dest.display()),
+                                false,
+                            ),
+                            Err(e) => push_toast(reader_wv, &format!("Lỗi ghi file: {e}"), true),
+                        }
+                    }
+                }
+                Err(e) => push_toast(reader_wv, &format!("Không thể lấy file đính kèm: {e}"), true),
+            }
+        }
+        IpcCommand::OpenEmbeddedAttachment {
+            tab_id,
+            item_id,
+            att_id,
+        } => {
+            match resolve_attachment(state, &tab_id, item_id.as_deref(), &att_id) {
+                Ok(att) => {
+                    if let Some(doc) = att.embedded_doc {
+                        let new_tab_id = format!("tab_{}", uuid::Uuid::new_v4().simple());
+                        let title = if doc.detail.subject.trim().is_empty() {
+                            att.meta.filename.clone()
+                        } else {
+                            doc.detail.subject.clone()
+                        };
+                        state.tabs.push(OpenTab {
+                            summary: LocalTabSummary {
+                                tab_id: new_tab_id.clone(),
+                                title,
+                                file_path: format!("embedded://{}", att.meta.filename),
+                                extension: "msg".to_string(),
+                                kind: TabKind::SingleFile,
+                            },
+                            data: OpenTabData::SingleFile(*doc),
+                        });
+                        state.active_tab = new_tab_id;
+                        show_active_view(window, ms365_wv, reader_wv, topbar_wv, state);
+                    } else {
+                        push_toast(
+                            reader_wv,
+                            "File đính kèm này không phải email lồng nhau hợp lệ.",
+                            true,
+                        );
+                    }
+                }
+                Err(e) => push_toast(reader_wv, &format!("Lỗi mở email đính kèm: {e}"), true),
+            }
+        }
+        IpcCommand::ExportItem {
+            tab_id,
+            item_id,
+            format,
+        } => {
+            match resolve_full_document(state, &tab_id, item_id.as_deref()) {
+                Ok(doc) => {
+                    let safe_name = sanitize_filename(&doc.detail.subject);
+                    let (ext, content) = match format.as_str() {
+                        "ics" => ("ics", export_item_to_ics(&doc.detail)),
+                        "vcf" => ("vcf", export_item_to_vcf(&doc.detail)),
+                        _ => {
+                            let atts: Vec<_> = doc.attachments.values().collect();
+                            ("eml", export_item_to_eml(&doc.detail, &atts))
+                        }
+                    };
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_title("Xuất mục Outlook")
+                        .set_file_name(format!("{safe_name}.{ext}"))
+                        .save_file()
+                    {
+                        match std::fs::write(&dest, content.as_bytes()) {
+                            Ok(_) => push_toast(
+                                reader_wv,
+                                &format!("Đã xuất file thành công: {}", dest.display()),
+                                false,
+                            ),
+                            Err(e) => push_toast(reader_wv, &format!("Lỗi xuất file: {e}"), true),
+                        }
+                    }
+                }
+                Err(e) => push_toast(reader_wv, &format!("Không thể xuất mục: {e}"), true),
+            }
+        }
+    }
+}
+
+fn resolve_attachment(
+    state: &AppState,
+    tab_id: &str,
+    item_id: Option<&str>,
+    att_id: &str,
+) -> anyhow::Result<outlook_web::models::AttachmentData> {
+    let tab = state
+        .find_tab(tab_id)
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy tab đang mở"))?;
+    match &tab.data {
+        OpenTabData::SingleFile(doc) => doc
+            .attachments
+            .get(att_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Không tìm thấy đính kèm {att_id}")),
+        OpenTabData::Archive(arch) => {
+            let iid = item_id.ok_or_else(|| anyhow::anyhow!("Thiếu item_id"))?;
+            state
+                .pst_worker
+                .get_attachment(arch.store_id.clone(), iid.to_string(), att_id.to_string())
+        }
+    }
+}
+
+fn resolve_full_document(
+    state: &AppState,
+    tab_id: &str,
+    item_id: Option<&str>,
+) -> anyhow::Result<ParsedDocument> {
+    let tab = state
+        .find_tab(tab_id)
+        .ok_or_else(|| anyhow::anyhow!("Không tìm thấy tab đang mở"))?;
+    match &tab.data {
+        OpenTabData::SingleFile(doc) => Ok(doc.clone()),
+        OpenTabData::Archive(arch) => {
+            let iid = item_id.ok_or_else(|| anyhow::anyhow!("Thiếu item_id"))?;
+            state
+                .pst_worker
+                .get_full_document(arch.store_id.clone(), iid.to_string())
+        }
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "outlook_export".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
