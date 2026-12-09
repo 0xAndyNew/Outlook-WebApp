@@ -311,11 +311,17 @@ fn test_windows_toast_xml_and_aumid_registration() {
     assert_eq!(escape_xml("A & B <tag> \"hi\""), "A &amp; B &lt;tag&gt; &quot;hi&quot;");
 
     let logo = PathBuf::from(r"C:\Users\Test\AppData\Local\OutlookWeb\OutlookWeb.png");
-    let xml = build_toast_xml("Nguyễn Văn A", "Báo cáo quý 4 <quan trọng>", Some(&logo));
+    let xml = build_toast_xml(
+        "Nguyễn Văn A",
+        "Báo cáo quý 4 <quan trọng>",
+        "Chào anh, em gửi tóm tắt số liệu mới nhất...",
+        Some(&logo),
+    );
     assert!(xml.contains(r#"template="ToastGeneric""#));
     assert!(xml.contains("Notification.Mail"));
     assert!(xml.contains("file:///C:/Users/Test/AppData/Local/OutlookWeb/OutlookWeb.png"));
     assert!(xml.contains("&lt;quan trọng&gt;"));
+    assert!(xml.contains("tóm tắt số liệu mới nhất"));
 
     #[cfg(windows)]
     {

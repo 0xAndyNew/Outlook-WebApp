@@ -19,9 +19,15 @@ pub fn escape_xml(input: &str) -> String {
     out
 }
 
-pub fn build_toast_xml(title: &str, body: &str, logo_path: Option<&PathBuf>) -> String {
+pub fn build_toast_xml(
+    title: &str,
+    subject: &str,
+    preview: &str,
+    logo_path: Option<&PathBuf>,
+) -> String {
     let safe_title = escape_xml(title.trim());
-    let safe_body = escape_xml(body.trim());
+    let safe_subject = escape_xml(subject.trim());
+    let safe_preview = escape_xml(preview.trim());
 
     let logo_tag = match logo_path {
         Some(p) => {
@@ -34,14 +40,20 @@ pub fn build_toast_xml(title: &str, body: &str, logo_path: Option<&PathBuf>) -> 
         None => String::new(),
     };
 
-    let body_tag = if safe_body.is_empty() {
+    let subject_tag = if safe_subject.is_empty() {
         String::new()
     } else {
-        format!("<text>{safe_body}</text>")
+        format!("<text>{safe_subject}</text>")
+    };
+
+    let preview_tag = if safe_preview.is_empty() {
+        String::new()
+    } else {
+        format!("<text>{safe_preview}</text>")
     };
 
     format!(
-        r#"<toast activationType="foreground" launch="focus"><visual><binding template="ToastGeneric">{logo_tag}<text>{safe_title}</text>{body_tag}</binding></visual><audio src="ms-winsoundevent:Notification.Mail"/></toast>"#
+        r#"<toast activationType="foreground" launch="focus"><visual><binding template="ToastGeneric">{logo_tag}<text>{safe_title}</text>{subject_tag}{preview_tag}</binding></visual><audio src="ms-winsoundevent:Notification.Mail"/></toast>"#
     )
 }
 
@@ -115,18 +127,19 @@ mod win_toast {
     }
 
     /// Shows a native Windows 10/11 Toast Notification in Action Center with mail sound and Fluent 3D icon.
+    /// Renders up to 3 lines: Sender/Title (bold), Email Subject, and Email Body Summary/Preview.
     /// Invokes `on_click` when the user clicks the notification banner.
-    pub fn show_windows_toast<F>(title: &str, body: &str, on_click: F) -> Result<()>
+    pub fn show_windows_toast<F>(title: &str, subject: &str, preview: &str, on_click: F) -> Result<()>
     where
         F: Fn() + Send + Sync + 'static,
     {
         let logo = ensure_notification_logo_png();
-        let xml_with_logo = build_toast_xml(title, body, logo.as_ref());
+        let xml_with_logo = build_toast_xml(title, subject, preview, logo.as_ref());
 
         let xml_doc = XmlDocument::new()
             .map_err(|e| anyhow::anyhow!("XmlDocument::new failed: {e}"))?;
         if xml_doc.LoadXml(&HSTRING::from(&xml_with_logo)).is_err() {
-            let fallback_xml = build_toast_xml(title, body, None);
+            let fallback_xml = build_toast_xml(title, subject, preview, None);
             xml_doc
                 .LoadXml(&HSTRING::from(fallback_xml))
                 .map_err(|e| anyhow::anyhow!("XmlDocument::LoadXml fallback failed: {e}"))?;
@@ -164,7 +177,7 @@ pub use win_toast::{
 pub fn init_windows_notifications() {}
 
 #[cfg(not(windows))]
-pub fn show_windows_toast<F>(_title: &str, _body: &str, _on_click: F) -> Result<()>
+pub fn show_windows_toast<F>(_title: &str, _subject: &str, _preview: &str, _on_click: F) -> Result<()>
 where
     F: Fn() + Send + Sync + 'static,
 {
