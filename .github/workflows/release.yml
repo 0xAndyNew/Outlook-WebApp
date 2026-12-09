@@ -43,6 +43,7 @@ jobs:
             - Tích hợp trực tiếp **Microsoft 365 Outlook Web** (`outlook.office.com` / `outlook.live.com`) trên thanh tiêu đề gọn **34px**, ẩn cột ứng dụng trái tối ưu không gian đọc mail.
             - Đọc Offline đầy đủ **`.msg`**, **`.eml`**, **`.pst`** và **`.ost`** (Mail, Calendar, Contacts, Tasks & Notes, ảnh inline `cid:`, file đính kèm, xuất `.ics`/`.vcf`/`.eml`).
             - Chạy nền & thu nhỏ xuống **Windows System Tray**.
+            - **Thông báo Windows gốc (Windows 10/11 Action Center Toast)**: hiển thị banner kèm icon Fluent 3D, âm thanh Mail chuẩn Windows, lưu trong Notification Center và bấm vào thông báo bật ngay cửa sổ `OutlookWeb` từ khay hệ thống.
             - Tự động khai báo với Windows (`HKCU`) & hỗ trợ cài đặt / gỡ cài đặt chuẩn Windows (**Installed Apps**).
 
             ### Hướng dẫn cài đặt

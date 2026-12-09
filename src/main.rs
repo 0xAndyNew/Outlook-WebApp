@@ -3,6 +3,7 @@
 use outlook_web::models::{
     ArchiveInfo, LocalTabSummary, OutlookItemKind, ParsedDocument, TabKind,
 };
+use outlook_web::notifications;
 use outlook_web::parsers::mapi_props::{export_item_to_eml, export_item_to_ics, export_item_to_vcf};
 use outlook_web::parsers::pst_worker::PstWorkerHandle;
 use outlook_web::parsers::{FileFormat, detect_format_from_path, parse_single_file};
@@ -80,11 +81,19 @@ enum IpcCommand {
     },
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum Ms365WebIpc {
+    Ms365Notify { title: String, body: String },
+}
+
 enum UserEvent {
     Ipc(IpcCommand),
     OpenFiles(Vec<PathBuf>),
     TrayIcon(TrayIconEvent),
     TrayMenu(MenuEvent),
+    NativeNotification { title: String, body: String },
+    FocusFromNotification,
 }
 
 enum OpenTabData {
@@ -398,6 +407,118 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     return;
   }
 
+  // ---- 1. Native Windows Toast Notification Bridge ----
+  let lastExplicitNotifyAt = 0;
+  let lastDedupKey = '';
+  let lastDedupAt = 0;
+
+  function postNativeNotify(title, body, isExplicit) {
+    const t = String(title || 'OutlookWeb').trim().slice(0, 160);
+    const b = String(body || '').trim().slice(0, 400);
+    if (!t && !b) return;
+    const now = Date.now();
+    const key = t + '\n' + b;
+    if (key === lastDedupKey && (now - lastDedupAt) < 3000) return;
+    lastDedupKey = key;
+    lastDedupAt = now;
+    if (isExplicit) lastExplicitNotifyAt = now;
+    try {
+      if (window.ipc && window.ipc.postMessage) {
+        window.ipc.postMessage(JSON.stringify({
+          cmd: 'ms365_notify',
+          title: t,
+          body: b
+        }));
+      }
+    } catch (_) {}
+  }
+
+  try {
+    const NativeNotificationShim = function(title, options) {
+      const opts = options || {};
+      this.title = String(title || '');
+      this.body = String(opts.body || '');
+      this.tag = String(opts.tag || '');
+      this.onclick = null;
+      this.onclose = null;
+      this.onerror = null;
+      this.onshow = null;
+      postNativeNotify(this.title, this.body, true);
+      setTimeout(() => {
+        try { if (typeof this.onshow === 'function') this.onshow(new Event('show')); } catch (_) {}
+      }, 0);
+    };
+    NativeNotificationShim.prototype.close = function() {};
+    NativeNotificationShim.prototype.addEventListener = function() {};
+    NativeNotificationShim.prototype.removeEventListener = function() {};
+    Object.defineProperty(NativeNotificationShim, 'permission', {
+      get: function() { return 'granted'; },
+      configurable: true
+    });
+    NativeNotificationShim.requestPermission = function(cb) {
+      if (typeof cb === 'function') {
+        try { cb('granted'); } catch (_) {}
+      }
+      return Promise.resolve('granted');
+    };
+    Object.defineProperty(window, 'Notification', {
+      value: NativeNotificationShim,
+      writable: true,
+      configurable: true
+    });
+
+    if (window.ServiceWorkerRegistration && ServiceWorkerRegistration.prototype) {
+      ServiceWorkerRegistration.prototype.showNotification = function(title, options) {
+        const opts = options || {};
+        postNativeNotify(title, opts.body || '', true);
+        return Promise.resolve();
+      };
+    }
+
+    if (navigator.permissions && navigator.permissions.query) {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = function(desc) {
+        if (desc && desc.name === 'notifications') {
+          return Promise.resolve({
+            state: 'granted',
+            name: 'notifications',
+            onchange: null,
+            addEventListener: function() {},
+            removeEventListener: function() {},
+            dispatchEvent: function() { return false; }
+          });
+        }
+        return origQuery(desc);
+      };
+    }
+  } catch (_) {}
+
+  // Fallback monitor: detect unread count increase in Outlook Web document.title (e.g. "(1) Mail - ...")
+  let prevUnread = null;
+  let titleReadyAt = Date.now() + 6000;
+  function checkTitleUnread() {
+    const m = (document.title || '').match(/^\s*\((\d+)\)/);
+    const count = m ? parseInt(m[1], 10) : 0;
+    if (prevUnread === null) {
+      prevUnread = count;
+      return;
+    }
+    if (count > prevUnread && Date.now() > titleReadyAt) {
+      const delta = count - prevUnread;
+      // Only fire fallback if explicit window.Notification didn't already fire
+      setTimeout(() => {
+        if (Date.now() - lastExplicitNotifyAt > 3500) {
+          const msg = delta === 1
+            ? 'Bạn có 1 thư mới chưa đọc (' + count + ' thư chưa đọc).'
+            : 'Bạn có ' + delta + ' thư mới chưa đọc (' + count + ' thư chưa đọc).';
+          postNativeNotify('Thư mới — OutlookWeb', msg, false);
+        }
+      }, 900);
+    }
+    prevUnread = count;
+  }
+
+  // ---- 2. Hide MS365 Left Navigation Rail ----
   let isHidden = true;
   let railEl = null;
   let railParent = null;
@@ -473,16 +594,20 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     }
   }
 
-  window.__setMs365LeftRailHidden = function(hide) {
-    isHidden = !!hide;
-    applyRailState();
-  };
-
   function boot() {
     applyRailState();
+    checkTitleUnread();
     if (document.body) {
-      const obs = new MutationObserver(() => applyRailState());
+      const obs = new MutationObserver(() => {
+        applyRailState();
+        checkTitleUnread();
+      });
       obs.observe(document.body, { childList: true, subtree: true });
+    }
+    const titleEl = document.querySelector('title');
+    if (titleEl) {
+      const tObs = new MutationObserver(() => checkTitleUnread());
+      tObs.observe(titleEl, { childList: true, characterData: true, subtree: true });
     }
   }
 
@@ -491,7 +616,10 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
   } else {
     boot();
   }
-  setInterval(applyRailState, 1200);
+  setInterval(() => {
+    applyRailState();
+    checkTitleUnread();
+  }, 1500);
 })();
 "#;
 
@@ -553,6 +681,8 @@ fn main() -> wry::Result<()> {
 
     // Auto-register silently with Windows Registry (HKCU, no Admin required) on startup
     let _ = windows_integration::ensure_registered_on_startup();
+    // Initialize native Windows 10/11 AppUserModelID + Fluent 3D icon for Action Center Toast Notifications
+    notifications::init_windows_notifications();
 
     // Setup Windows System Tray icon & context menu
     let menu_id_show = MenuId::new("tray_show");
@@ -632,10 +762,19 @@ fn main() -> wry::Result<()> {
 
     // 2. Microsoft 365 Outlook Web (Real Outlook Office 365 UI)
     let proxy_ms365_drop = event_loop.create_proxy();
+    let proxy_ms365_notify = event_loop.create_proxy();
     let ms365_wv = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(OFFICE365_URL)
         .with_initialization_script(MS365_HIDE_LEFT_RAIL_JS)
         .with_bounds(content_rect)
+        .with_ipc_handler(move |req: http::Request<String>| {
+            if let Ok(Ms365WebIpc::Ms365Notify { title, body }) =
+                serde_json::from_str::<Ms365WebIpc>(req.body())
+            {
+                let _ = proxy_ms365_notify
+                    .send_event(UserEvent::NativeNotification { title, body });
+            }
+        })
         .with_new_window_req_handler(|url, _features| {
             if is_microsoft_internal_url(&url) {
                 NewWindowResponse::Allow
@@ -689,6 +828,7 @@ fn main() -> wry::Result<()> {
         .build_as_child(&window)?;
 
     let mut state = AppState::new(cli_files);
+    let proxy_toast_click = event_loop.create_proxy();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -767,6 +907,17 @@ fn main() -> wry::Result<()> {
                     tray_icon.take();
                     *control_flow = ControlFlow::Exit;
                 }
+            }
+            Event::UserEvent(UserEvent::NativeNotification { title, body }) => {
+                let proxy = proxy_toast_click.clone();
+                let _ = notifications::show_windows_toast(&title, &body, move || {
+                    let _ = proxy.send_event(UserEvent::FocusFromNotification);
+                });
+            }
+            Event::UserEvent(UserEvent::FocusFromNotification) => {
+                restore_window_from_tray(&window);
+                state.active_tab = "ms365".to_string();
+                show_active_view(&window, &ms365_wv, &reader_wv, &topbar_wv, &state);
             }
             Event::UserEvent(UserEvent::Ipc(cmd)) => {
                 if matches!(cmd, IpcCommand::WinClose) {

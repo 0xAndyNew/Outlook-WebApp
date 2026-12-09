@@ -163,6 +163,7 @@ mod win_impl {
         let _ = root.delete_subkey_all(
             "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\OutlookWeb.exe",
         );
+        crate::notifications::unregister_aumid_under_root(root);
 
         Ok(())
     }

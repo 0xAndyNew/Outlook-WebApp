@@ -511,7 +511,10 @@ mod win_setup {
                     SendMessageW(h_progress, PBM_SETRANGE, 0, (100usize << 16) as LPARAM);
                     SendMessageW(h_progress, PBM_SETPOS, 0, 0);
 
-                    let st_txt = wide("Sẵn sàng cài đặt OutlookWeb phiên bản 0.1.0.");
+                    let st_txt = wide(&format!(
+                        "Sẵn sàng cài đặt OutlookWeb phiên bản {}.",
+                        env!("CARGO_PKG_VERSION")
+                    ));
                     let h_status = CreateWindowExW(
                         0,
                         lbl_cls.as_ptr(),

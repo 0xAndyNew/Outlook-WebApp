@@ -304,6 +304,52 @@ fn test_windows_uninstall_registry_and_shortcut_creation() {
 }
 
 #[test]
+fn test_windows_toast_xml_and_aumid_registration() {
+    use outlook_web::notifications::{build_toast_xml, escape_xml};
+    use std::path::PathBuf;
+
+    assert_eq!(escape_xml("A & B <tag> \"hi\""), "A &amp; B &lt;tag&gt; &quot;hi&quot;");
+
+    let logo = PathBuf::from(r"C:\Users\Test\AppData\Local\OutlookWeb\OutlookWeb.png");
+    let xml = build_toast_xml("Nguyễn Văn A", "Báo cáo quý 4 <quan trọng>", Some(&logo));
+    assert!(xml.contains(r#"template="ToastGeneric""#));
+    assert!(xml.contains("Notification.Mail"));
+    assert!(xml.contains("file:///C:/Users/Test/AppData/Local/OutlookWeb/OutlookWeb.png"));
+    assert!(xml.contains("&lt;quan trọng&gt;"));
+
+    #[cfg(windows)]
+    {
+        use outlook_web::notifications::{
+            APP_USER_MODEL_ID, register_aumid_under_root, unregister_aumid_under_root,
+        };
+        use winreg::RegKey;
+        use winreg::enums::*;
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let temp_root_path = format!(
+            "Software\\OutlookWeb_AumidTest_{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let (temp_root, _) = hkcu.create_subkey(&temp_root_path).unwrap();
+        register_aumid_under_root(&temp_root, Some(&logo)).expect("register AUMID failed");
+
+        let sub = temp_root
+            .open_subkey(format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}"))
+            .expect("AUMID key created");
+        let dn: String = sub.get_value("DisplayName").unwrap();
+        assert_eq!(dn, "OutlookWeb");
+
+        unregister_aumid_under_root(&temp_root);
+        assert!(
+            temp_root
+                .open_subkey(format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}"))
+                .is_err()
+        );
+        let _ = hkcu.delete_subkey_all(&temp_root_path);
+    }
+}
+
+#[test]
 fn test_msg_ole2_cfb_parsing_and_rtf_fallback() {
     use outlook_web::parsers::msg::parse_msg_bytes;
     use std::io::{Cursor, Write};

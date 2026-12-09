@@ -4,6 +4,7 @@ pub const READER_CSS: &str = include_str!("reader.css");
 pub const READER_JS: &str = include_str!("reader.js");
 
 pub const ICON_64_PNG: &[u8] = include_bytes!("../../assets/icon_64.png");
+pub const ICON_256_PNG: &[u8] = include_bytes!("../../assets/icon.png");
 pub const ICON_32_RGBA: &[u8] = include_bytes!("../../assets/icon_32.rgba");
 pub const ICON_128_RGBA: &[u8] = include_bytes!("../../assets/icon_128.rgba");
 pub const ICON_ICO: &[u8] = include_bytes!("../../assets/OutlookWeb.ico");
