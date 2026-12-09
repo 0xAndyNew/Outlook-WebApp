@@ -417,37 +417,42 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     return;
   }
 
-  // ---- 1. Native Windows Toast Notification Bridge (Rich Email Summary: Sender + Subject + Preview) ----
-  let lastRichNotifyAt = 0;
-  let lastDedupKey = '';
-  let lastDedupAt = 0;
+  // ---- 1. Native Windows Toast Notification Bridge (Rich Email Summary ONLY: Sender + Subject + Preview) ----
+  const recentNotifies = new Map();
 
   function cleanText(s, maxLen) {
     return String(s || '')
+      .replace(/[\uE000-\uF8FF]/g, '') // strip Fluent Private Use Area icon font glyphs
       .replace(/[\r\n\t]+/g, ' ')
       .replace(/\s{2,}/g, ' ')
       .trim()
       .slice(0, maxLen);
   }
 
-  function postNativeNotify(title, subject, body, isRich) {
-    const t = cleanText(title || 'OutlookWeb', 140);
+  function postNativeNotify(title, subject, body) {
+    const t = cleanText(title || '', 140);
     let sub = cleanText(subject || '', 180);
     let b = cleanText(body || '', 260);
     if (sub && b && b.toLowerCase() === sub.toLowerCase()) b = '';
     if (!t && !sub && !b) return;
 
+    // Strong 15-second deduplication by Sender + Subject so Layer 0 (JSON), Layer 1 (Notification),
+    // and Layer 2 (DOM) never fire twice for the same incoming email!
     const now = Date.now();
-    const key = (t + '|' + sub + '|' + b.slice(0, 80)).toLowerCase();
-    if (key === lastDedupKey && (now - lastDedupAt) < 5000) return;
-    lastDedupKey = key;
-    lastDedupAt = now;
-    if (isRich) lastRichNotifyAt = now;
+    const dedupKey = (t + '|' + (sub || b.slice(0, 60))).toLowerCase();
+    const prevAt = recentNotifies.get(dedupKey);
+    if (prevAt && (now - prevAt) < 15000) return;
+    recentNotifies.set(dedupKey, now);
+    if (recentNotifies.size > 100) {
+      for (const [k, ts] of recentNotifies) {
+        if (now - ts > 30000) recentNotifies.delete(k);
+      }
+    }
 
     try {
       const payload = JSON.stringify({
         cmd: 'ms365_notify',
-        title: t,
+        title: t || 'OutlookWeb',
         subject: sub,
         body: b
       });
@@ -609,10 +614,9 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
           const recentlyDeleted = (now - lastDeleteActionAt) < 2500;
           if (isExplicitUnread && !isDraft && isRecent && !recentlyDeleted && !isViewingExcludedFolder()) {
             postNativeNotify(
-              sender || 'Thư mới — OutlookWeb',
+              sender || 'OutlookWeb',
               subj,
-              typeof prev === 'string' ? prev : '',
-              true
+              typeof prev === 'string' ? prev : ''
             );
           }
         }
@@ -698,7 +702,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       const bodyParts = this.body.split('\n').map(s => s.trim()).filter(Boolean);
       const sub = bodyParts.length >= 2 ? bodyParts[0] : '';
       const snippet = bodyParts.length >= 2 ? bodyParts.slice(1).join(' ') : this.body;
-      postNativeNotify(this.title, sub, snippet, true);
+      postNativeNotify(this.title, sub, snippet);
       setTimeout(() => {
         try { if (typeof this.onshow === 'function') this.onshow(new Event('show')); } catch (_) {}
       }, 0);
@@ -728,7 +732,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
         const bodyParts = String(opts.body || '').split('\n').map(s => s.trim()).filter(Boolean);
         const sub = bodyParts.length >= 2 ? bodyParts[0] : '';
         const snippet = bodyParts.length >= 2 ? bodyParts.slice(1).join(' ') : String(opts.body || '');
-        postNativeNotify(title, sub, snippet, true);
+        postNativeNotify(title, sub, snippet);
         return Promise.resolve();
       };
     }
@@ -859,7 +863,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       knownConvIds.add(id);
       const info = parseOwaRowInfo(r);
       if (info.isUnread) {
-        postNativeNotify(info.sender, info.subject, info.preview, true);
+        postNativeNotify(info.sender, info.subject, info.preview);
       }
     }
     for (let i = checkCount; i < rows.length; i++) {
@@ -873,90 +877,6 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
         if (id) knownConvIds.add(id);
       }
     }
-  }
-
-  // Layer 3: Fallback Folder Tree unread counter watcher (only triggers if Layer 0/1/2 didn't already
-  // deliver a rich Sender + Subject + Preview notification within 1.8s)
-  const folderUnreadMap = new Map();
-  let folderWarmupUntil = Date.now() + 6500;
-
-  function extractFolderUnread(treeItem) {
-    const rawName = (
-      treeItem.getAttribute('data-folder-name') ||
-      treeItem.getAttribute('title') ||
-      treeItem.getAttribute('aria-label') ||
-      ''
-    ).trim();
-    if (!rawName) return null;
-
-    const textLines = (treeItem.innerText || '')
-      .split('\n')
-      .map(s => s.trim())
-      .filter(Boolean);
-    const folderLabel = textLines[0] || rawName.split(/\s+\d+/)[0].trim();
-    if (isExcludedFolderName(folderLabel) || isExcludedFolderName(rawName)) {
-      return null;
-    }
-
-    let count = 0;
-    for (let i = textLines.length - 1; i >= 1; i--) {
-      if (/^\d{1,6}$/.test(textLines[i])) {
-        count = parseInt(textLines[i], 10);
-        break;
-      }
-    }
-    if (count === 0) {
-      const aria = treeItem.getAttribute('aria-label') || '';
-      const m = aria.match(/(\d+)\s*(unread|chưa đọc)/i);
-      if (m) count = parseInt(m[1], 10);
-    }
-
-    const key = (treeItem.getAttribute('data-folder-name') || folderLabel).toLowerCase();
-    return { key, name: folderLabel, count };
-  }
-
-  function scanFolderUnreads() {
-    const items = document.querySelectorAll('[role="treeitem"]');
-    if (!items.length) return;
-    const now = Date.now();
-    const warming = now < folderWarmupUntil;
-
-    for (const item of items) {
-      const info = extractFolderUnread(item);
-      if (!info) continue;
-      const prev = folderUnreadMap.get(info.key);
-      folderUnreadMap.set(info.key, info.count);
-      if (warming || prev === undefined) continue;
-
-      if (info.count > prev) {
-        const fName = info.name;
-        setTimeout(() => {
-          if (Date.now() - lastRichNotifyAt > 4500) {
-            postNativeNotify('Thư mới — ' + fName, 'Bấm để mở và xem nội dung email mới.', '', false);
-          }
-        }, 1800);
-      }
-    }
-  }
-
-  // Layer 4: Keep title watcher passive (only if no rich summary arrived)
-  let prevTitleUnread = null;
-  let titleReadyAt = Date.now() + 6500;
-  function checkTitleUnread() {
-    const m = (document.title || '').match(/^\s*\((\d+)\)/);
-    const count = m ? parseInt(m[1], 10) : 0;
-    if (prevTitleUnread === null) {
-      prevTitleUnread = count;
-      return;
-    }
-    if (count > prevTitleUnread && Date.now() > titleReadyAt) {
-      setTimeout(() => {
-        if (Date.now() - lastRichNotifyAt > 4500) {
-          postNativeNotify('Thư mới — OutlookWeb', 'Bấm để mở và xem nội dung email mới.', '', false);
-        }
-      }, 2000);
-    }
-    prevTitleUnread = count;
   }
 
   // ---- 2. Hide MS365 Left Navigation Rail ----
@@ -1038,8 +958,6 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
   function runAllChecks() {
     applyRailState();
     scanNewMessages();
-    scanFolderUnreads();
-    checkTitleUnread();
   }
 
   let debounceTimer = null;
@@ -1056,11 +974,6 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     if (document.body) {
       const obs = new MutationObserver(() => scheduleChecks());
       obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-    }
-    const titleEl = document.querySelector('title');
-    if (titleEl) {
-      const tObs = new MutationObserver(() => checkTitleUnread());
-      tObs.observe(titleEl, { childList: true, characterData: true, subtree: true });
     }
   }
 
