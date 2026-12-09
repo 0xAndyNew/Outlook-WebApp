@@ -1,0 +1,34 @@
+name: Keep Only Latest Release
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cleanup-releases.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete all older GitHub Releases and their tags (keep newest only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Fetch non-draft releases sorted newest first by created_at
+          TAGS=$(gh api "repos/${REPO}/releases?per_page=100" --jq '[.[] | select(.draft == false)] | sort_by(.created_at) | reverse | .[1:] | .[].tag_name')
+          if [ -z "$TAGS" ]; then
+            echo "Only 1 release exists; nothing to prune."
+            exit 0
+          fi
+          for tag in $TAGS; do
+            echo "Deleting old release & tag: $tag"
+            gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || true
+          done
