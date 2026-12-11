@@ -498,30 +498,58 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     return false;
   }
 
-  // Track recent Delete key / Delete button actions so moving an unread mail to Deleted Items never notifies
+  // Track recent Delete or UI navigation/filter clicks so moving/filtering/switching tabs never notifies
   let lastDeleteActionAt = 0;
+  let lastUiNavClickAt = 0;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Delete' || e.key === 'Backspace') lastDeleteActionAt = Date.now();
   }, true);
   window.addEventListener('click', (e) => {
     try {
-      const btn = e.target && e.target.closest ? e.target.closest('button, [role="menuitem"]') : null;
+      const btn = e.target && e.target.closest ? e.target.closest('button, [role="menuitem"], [role="treeitem"], [role="tab"]') : null;
       if (!btn) return;
+      const role = (btn.getAttribute('role') || '').toLowerCase();
       const lbl = ((btn.getAttribute('aria-label') || btn.getAttribute('title') || btn.textContent || '')).toLowerCase();
-      if (lbl.includes('delete') || lbl.includes('xóa') || lbl.includes('junk') || lbl.includes('spam')) {
+      if (lbl.includes('delete') || lbl.includes('xóa') || lbl.includes('junk') || lbl.includes('spam') || lbl.includes('archive')) {
         lastDeleteActionAt = Date.now();
+      }
+      if (
+        role === 'treeitem' ||
+        role === 'tab' ||
+        lbl.includes('focused') ||
+        lbl.includes('other') ||
+        lbl.includes('filter') ||
+        lbl.includes('unread') ||
+        lbl.includes('chưa đọc') ||
+        lbl.includes('bộ lọc') ||
+        lbl.includes('search')
+      ) {
+        lastUiNavClickAt = Date.now();
       }
     } catch (_) {}
   }, true);
 
   // Layer 0 (Passive Read-Only Network/Push Summary Extractor):
-  // Passively inspects OWA's own JSON responses from fetch/WebSocket for newly arrived unread emails
-  // (received within the last 5 minutes) to extract exact Sender + Subject + Body Preview —
-  // works for BOTH Inbox AND any subfolder (FTI.Support, A ThắngNX...) even when hidden in tray!
+  // STRICTLY notifies ONLY for genuinely newly-arrived emails received AFTER OutlookWeb launched
+  // and within the last 90 seconds (never existing/older unread emails!).
+  const appStartedAt = Date.now();
   const seenNetIds = new Set();
   const excludedFolderIds = new Set();
-  const netWarmupUntil = Date.now() + 6500;
-  const FIVE_MIN_MS = 5 * 60 * 1000;
+  const netWarmupUntil = appStartedAt + 7000;
+  const MAX_NEW_AGE_MS = 90 * 1000; // strictly <= 90 seconds old
+  let highestSeenTs = appStartedAt - 10000;
+
+  function rememberNetId(id) {
+    seenNetIds.add(id);
+    if (seenNetIds.size > 2500) {
+      // Evict oldest 500 entries (FIFO) instead of clearing everything
+      let n = 0;
+      for (const k of seenNetIds) {
+        seenNetIds.delete(k);
+        if (++n >= 500) break;
+      }
+    }
+  }
 
   function extractSenderName(obj) {
     if (!obj || typeof obj !== 'object') return '';
@@ -597,8 +625,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       const isExplicitUnread =
         node.IsRead === false ||
         (typeof node.UnreadCount === 'number' && node.UnreadCount > 0) ||
-        node.EventType === 'NewMail' ||
-        node.EventType === 'RowAdded';
+        node.EventType === 'NewMail';
 
       const isDraft = node.IsDraft === true;
       const now = Date.now();
@@ -606,13 +633,32 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
 
       if (rawId) {
         if (now < netWarmupUntil) {
-          seenNetIds.add(rawId);
+          rememberNetId(rawId);
+          if (ts > highestSeenTs && ts <= now + 60000) highestSeenTs = ts;
         } else if (!seenNetIds.has(rawId)) {
-          seenNetIds.add(rawId);
-          if (seenNetIds.size > 2000) seenNetIds.clear();
-          const isRecent = ts > 0 ? (now - ts <= FIVE_MIN_MS && ts <= now + 120000) : (node.EventType === 'NewMail' || node.EventType === 'RowAdded');
-          const recentlyDeleted = (now - lastDeleteActionAt) < 2500;
-          if (isExplicitUnread && !isDraft && isRecent && !recentlyDeleted && !isViewingExcludedFolder()) {
+          rememberNetId(rawId);
+          // Require EITHER an explicit Exchange NewMail push event OR a real timestamp that is:
+          //   1) received AFTER this app started (ts >= appStartedAt - 10s),
+          //   2) received within the last 90 seconds (now - ts <= 90s),
+          //   3) not significantly older than the newest mail we already saw (ts >= highestSeenTs - 30s).
+          const isExplicitNewPush = node.EventType === 'NewMail';
+          const isTrulyFreshTs =
+            ts > 0 &&
+            ts >= (appStartedAt - 10000) &&
+            (now - ts) <= MAX_NEW_AGE_MS &&
+            ts <= (now + 120000) &&
+            ts >= (highestSeenTs - 30000);
+
+          if (ts > highestSeenTs && ts <= now + 120000) highestSeenTs = ts;
+
+          const recentlyDeleted = (now - lastDeleteActionAt) < 3000;
+          if (
+            isExplicitUnread &&
+            !isDraft &&
+            (isExplicitNewPush || isTrulyFreshTs) &&
+            !recentlyDeleted &&
+            !isViewingExcludedFolder()
+          ) {
             postNativeNotify(
               sender || 'OutlookWeb',
               subj,
@@ -755,11 +801,50 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     }
   } catch (_) {}
 
-  // Layer 2: Watch active OWA message list ([data-convid]) for brand-new unread emails
-  // Cleanly separates Sender Name, Subject, and Email Body Preview snippet!
+  // Layer 2: Watch ONLY the #1 topmost row ([data-convid]) when scrolled to the very top,
+  // and ONLY if its displayed clock time is within ±2 minutes of NOW (rejects all older unread emails!).
   const knownConvIds = new Set();
   let lastRouteKey = '';
-  let routeStabilizeUntil = Date.now() + 5000;
+  let routeStabilizeUntil = Date.now() + 7000;
+
+  function isClockTimeJustNow(rawText) {
+    if (!rawText) return false;
+    // Reject rows with explicit past-day/date labels (Mon/Tue/12/10/Yesterday/Hôm qua...)
+    if (/\b(yesterday|hôm qua|mon|tue|wed|thu|fri|sat|sun|t2|t3|t4|t5|t6|t7|cn)\b/i.test(rawText)) {
+      return false;
+    }
+    if (/\b\d{1,2}[\/\-]\d{1,2}([\/\-]\d{2,4})?\b/.test(rawText)) {
+      return false;
+    }
+    // Extract HH:MM (with optional AM/PM or SA/CH) and verify it is within ±2 minutes of local clock
+    const m = rawText.match(/\b(\d{1,2}):(\d{2})\s*(AM|PM|SA|CH)?\b/i);
+    if (!m) return false;
+    let hh = parseInt(m[1], 10);
+    const mm = parseInt(m[2], 10);
+    const ampm = (m[3] || '').toUpperCase();
+    if (ampm === 'PM' || ampm === 'CH') {
+      if (hh < 12) hh += 12;
+    } else if (ampm === 'AM' || ampm === 'SA') {
+      if (hh === 12) hh = 0;
+    }
+    const now = new Date();
+    const rowMins = hh * 60 + mm;
+    const nowMins = now.getHours() * 60 + now.getMinutes();
+    let diff = Math.abs(nowMins - rowMins);
+    if (diff > 720) diff = 1440 - diff; // midnight wrap-around
+    return diff <= 2;
+  }
+
+  function isListScrolledToTop(rowEl) {
+    let cur = rowEl ? rowEl.parentElement : null;
+    while (cur && cur !== document.body) {
+      if (cur.scrollHeight > cur.clientHeight + 20 && cur.scrollTop > 12) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
 
   function isNoiseLine(s) {
     if (!s || s.length <= 2) return true; // avatar initials like "HD", "AN"
@@ -779,10 +864,16 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       lower.includes(' chưa đọc ') ||
       !!el.querySelector('[aria-label*="Unread"], [aria-label*="Chưa đọc"], [title*="Mark as read"], [title*="Đánh dấu là đã đọc"]');
 
-    const lines = (el.innerText || '')
-      .split('\n')
-      .map(s => s.trim())
-      .filter(s => !isNoiseLine(s));
+    const rawLines = (el.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+    // Find the timestamp line on the row (or in ARIA label) to verify it arrived JUST NOW (±2 min)
+    let timeCandidate = rawLines.find(l => /\b\d{1,2}:\d{2}\b/.test(l)) || '';
+    if (!timeCandidate && aria) {
+      const tm = aria.match(/\b((?:yesterday|hôm qua|mon|tue|wed|thu|fri|sat|sun|t2|t3|t4|t5|t6|t7|cn)\s+)?\d{1,2}:\d{2}(\s*(?:AM|PM|SA|CH))?\b/i);
+      if (tm) timeCandidate = tm[0];
+    }
+    const isJustNow = isClockTimeJustNow(timeCandidate);
+
+    const lines = rawLines.filter(s => !isNoiseLine(s));
 
     let sender = '';
     let subject = '';
@@ -805,7 +896,6 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       }
     }
 
-    // Fallback to cleaned ARIA label if preview/subject still empty
     if (!subject && aria) {
       let cleaned = aria
         .replace(/^(Unread|Collapsed|Expanded|Flagged|Pinned|Has attachments|Chưa đọc|Đã thu gọn|Đã ghim)\s+/gi, '')
@@ -820,7 +910,8 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
 
     return {
       isUnread,
-      sender: sender || 'Thư mới — OutlookWeb',
+      isJustNow,
+      sender: sender || 'OutlookWeb',
       subject,
       preview
     };
@@ -830,7 +921,7 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     const routeKey = location.pathname + location.search;
     if (routeKey !== lastRouteKey) {
       lastRouteKey = routeKey;
-      routeStabilizeUntil = Date.now() + 3500;
+      routeStabilizeUntil = Date.now() + 4000;
       knownConvIds.clear();
     }
 
@@ -838,8 +929,14 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
     if (!rows.length) return;
 
     const now = Date.now();
-    // Never notify when viewing Deleted Items / Junk / Drafts / Sent Items, or right after deleting
-    if (isViewingExcludedFolder() || (now - lastDeleteActionAt) < 2500) {
+    // Suppress while viewing excluded folders, right after delete, right after clicking folders/tabs/filters, or during warmup
+    if (
+      isViewingExcludedFolder() ||
+      (now - lastDeleteActionAt) < 3500 ||
+      (now - lastUiNavClickAt) < 3500 ||
+      now < routeStabilizeUntil ||
+      knownConvIds.size === 0
+    ) {
       for (const r of rows) {
         const id = r.getAttribute('data-convid');
         if (id) knownConvIds.add(id);
@@ -847,34 +944,29 @@ const MS365_HIDE_LEFT_RAIL_JS: &str = r#"
       return;
     }
 
-    if (now < routeStabilizeUntil || knownConvIds.size === 0) {
-      for (const r of rows) {
-        const id = r.getAttribute('data-convid');
-        if (id) knownConvIds.add(id);
+    // Check ONLY the #1 topmost row AND only when the message list is scrolled to the very top
+    const topRow = rows[0];
+    const topId = topRow ? topRow.getAttribute('data-convid') : null;
+    if (topId && !knownConvIds.has(topId)) {
+      knownConvIds.add(topId);
+      if (isListScrolledToTop(topRow)) {
+        const info = parseOwaRowInfo(topRow);
+        if (info.isUnread && info.isJustNow) {
+          postNativeNotify(info.sender, info.subject, info.preview);
+        }
       }
-      return;
     }
 
-    const checkCount = Math.min(rows.length, 3);
-    for (let i = 0; i < checkCount; i++) {
-      const r = rows[i];
-      const id = r.getAttribute('data-convid');
-      if (!id || knownConvIds.has(id)) continue;
-      knownConvIds.add(id);
-      const info = parseOwaRowInfo(r);
-      if (info.isUnread) {
-        postNativeNotify(info.sender, info.subject, info.preview);
-      }
-    }
-    for (let i = checkCount; i < rows.length; i++) {
+    // Record all other visible rows without notifying (never notify on scrolled/older rows)
+    for (let i = 1; i < rows.length; i++) {
       const id = rows[i].getAttribute('data-convid');
       if (id) knownConvIds.add(id);
     }
-    if (knownConvIds.size > 1500) {
-      knownConvIds.clear();
-      for (const r of rows) {
-        const id = r.getAttribute('data-convid');
-        if (id) knownConvIds.add(id);
+    if (knownConvIds.size > 2500) {
+      let n = 0;
+      for (const k of knownConvIds) {
+        knownConvIds.delete(k);
+        if (++n >= 500) break;
       }
     }
   }
